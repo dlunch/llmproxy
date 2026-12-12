@@ -9,8 +9,9 @@ use axum::{
 use futures_util::StreamExt;
 use llmproxy::{
     core::{
-        ErrorKind, EventStream, FinishReason, FunctionDefinition, InferenceRequest, Message,
-        Provider, ProviderEvent, ProxyError, Role, Tool, ToolCall, ToolChoice, WebSearchStatus,
+        ContentPart, ErrorKind, EventStream, FinishReason, FunctionDefinition, InferenceRequest,
+        Message, Provider, ProviderEvent, ProxyError, Role, Tool, ToolCall, ToolChoice,
+        WebSearchStatus,
     },
     providers::anthropic::AnthropicProvider,
     store::PgStore,
@@ -215,7 +216,7 @@ async fn fixture() -> Fixture {
 fn message(role: Role, content: &str) -> Message {
     Message {
         role,
-        content: content.into(),
+        content: vec![ContentPart::Text(content.into())],
         tool_calls: vec![],
         tool_call_id: None,
     }
@@ -283,7 +284,7 @@ async fn maps_requests_and_streams_text_and_function_calls() {
         message(Role::User, "Weather?"),
         Message {
             role: Role::Assistant,
-            content: String::new(),
+            content: vec![],
             tool_calls: vec![
                 ToolCall {
                     id: "call-1".into(),
@@ -307,6 +308,13 @@ async fn maps_requests_and_streams_text_and_function_calls() {
             ..message(Role::Tool, "")
         },
     ];
+    tools.messages[2]
+        .content
+        .push(ContentPart::Image("https://example.com/map.png".into()));
+    tools.messages[4]
+        .content
+        .push(ContentPart::Image("data:image/png;base64,AA==".into()));
+    tools.temperature = Some(0.5);
     tools.max_output_tokens = Some(512);
     tools.stop = vec!["END".into()];
     tools.tools = vec![
@@ -366,12 +374,12 @@ async fn maps_requests_and_streams_text_and_function_calls() {
         json!({"model":"tools","stream":true,"max_tokens":512,
             "system":"Be concise\n\nUse metric units",
             "messages":[
-                {"role":"user","content":[{"type":"text","text":"Weather?"}]},
+                {"role":"user","content":[{"type":"text","text":"Weather?"},{"type":"image","source":{"type":"url","url":"https://example.com/map.png"}}]},
                 {"role":"assistant","content":[
                     {"type":"tool_use","id":"call-1","name":"weather","input":{"city":"Seoul"}},
                     {"type":"tool_use","id":"call-2","name":"weather","input":{}}]},
                 {"role":"user","content":[
-                    {"type":"tool_result","tool_use_id":"call-1","content":"sunny"},
+                    {"type":"tool_result","tool_use_id":"call-1","content":[{"type":"text","text":"sunny"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]},
                     {"type":"tool_result","tool_use_id":"call-2","content":""}]}],
             "stop_sequences":["END"],
             "tools":[
@@ -380,11 +388,6 @@ async fn maps_requests_and_streams_text_and_function_calls() {
             "tool_choice":{"type":"tool","name":"weather"}})
     );
 
-    let mut sampled = request("not-called");
-    sampled.temperature = Some(0.5);
-    assert!(
-        matches!(infer(provider, sampled).await, Err(error) if matches!(error.kind, ErrorKind::InvalidRequest))
-    );
     let mut unanswered = request("not-called");
     unanswered.messages.push(message(Role::Assistant, "Hi"));
     assert!(
@@ -430,6 +433,7 @@ async fn resumes_paused_web_search_with_citations() {
                 finished = true;
             }
             ProviderEvent::ToolCallDelta { .. } => panic!("unexpected function call"),
+            ProviderEvent::Image(_) => panic!("unexpected image"),
         }
     }
     assert!(finished);

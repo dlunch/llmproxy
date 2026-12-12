@@ -80,7 +80,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 store.clone(),
                 client.clone(),
                 codex_auth,
-                "https://chatgpt.com/backend-api/codex/responses".into(),
+                "https://chatgpt.com/backend-api/codex",
                 metrics.clone(),
             )) as Arc<dyn Provider>,
         ),

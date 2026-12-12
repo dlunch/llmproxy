@@ -15,8 +15,8 @@ use http_body_util::BodyExt;
 use llmproxy::{
     api::{ApiState, router},
     core::{
-        ErrorKind, EventStream, FinishReason, InferenceRequest, Provider, ProviderEvent,
-        ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
+        ContentPart, ErrorKind, EventStream, FinishReason, ImageRequest, InferenceRequest, Message,
+        Provider, ProviderEvent, ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
     },
     gateway::{ConfiguredPolicy, Gateway},
     metrics::Metrics,
@@ -33,28 +33,65 @@ struct FakeProvider {
     observed: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
+struct TextOnlyProvider;
+
+#[async_trait]
+impl Provider for TextOnlyProvider {
+    async fn infer(
+        &self,
+        _: &str,
+        _: InferenceRequest,
+        _: CancellationToken,
+    ) -> Result<EventStream, ProxyError> {
+        unreachable!("only image requests are routed here")
+    }
+}
+
 #[async_trait]
 impl Provider for FakeProvider {
+    async fn generate_image(
+        &self,
+        _: &str,
+        request: ImageRequest,
+        _: CancellationToken,
+    ) -> Result<EventStream, ProxyError> {
+        Ok(Box::pin(futures_util::stream::iter([
+            Ok(ProviderEvent::Usage(Usage {
+                input_tokens: 5,
+                output_tokens: 2,
+            })),
+            Ok(ProviderEvent::Image(format!(
+                "{}:{}:{}:{}",
+                request.model,
+                request.prompt,
+                request.size.unwrap(),
+                request.images.iter().map(String::len).sum::<usize>()
+            ))),
+            Ok(ProviderEvent::Finished(FinishReason::Stop)),
+        ])))
+    }
+
     async fn infer(
         &self,
         _: &str,
         request: InferenceRequest,
         _: CancellationToken,
     ) -> Result<EventStream, ProxyError> {
+        let has_text = |message: &Message, expected: &str| matches!(message.content.as_slice(), [ContentPart::Text(text)] if text == expected);
         if request
             .messages
             .iter()
-            .any(|message| message.content == "setup error")
+            .any(|message| has_text(message, "setup error"))
         {
             return Err(ProxyError::new(
                 ErrorKind::InvalidRequest,
-                "Unsupported provider option",
+                "Unrepresentable conversation",
             ));
         }
         if request
             .messages
             .iter()
-            .any(|message| message.content == "timed text")
+            .any(|message| has_text(message, "timed text"))
         {
             tokio::time::sleep(Duration::from_millis(30)).await;
             return Ok(Box::pin(async_stream::stream! {
@@ -68,7 +105,7 @@ impl Provider for FakeProvider {
         let tool_call = request
             .messages
             .iter()
-            .any(|message| message.content == "call tool")
+            .any(|message| has_text(message, "call tool"))
             && !request
                 .messages
                 .iter()
@@ -76,7 +113,7 @@ impl Provider for FakeProvider {
         let search = request
             .messages
             .last()
-            .is_some_and(|message| message.content == "search");
+            .is_some_and(|message| has_text(message, "search"));
         for message in &request.messages {
             if matches!(message.role, Role::Tool) {
                 assert_eq!(message.tool_call_id.as_deref(), Some("call_weather"));
@@ -90,25 +127,21 @@ impl Provider for FakeProvider {
             ));
         }
         if search {
-            assert!(
-                request
-                    .tools
-                    .iter()
-                    .any(|tool| matches!(tool, Tool::WebSearch))
-            );
+            assert!(matches!(request.tools.as_slice(), [Tool::WebSearch]));
+            assert!(matches!(request.tool_choice, ToolChoice::Auto));
         }
         let fail = request
             .messages
             .iter()
-            .any(|message| message.content == "fail");
+            .any(|message| has_text(message, "fail"));
         let benchmark = request
             .messages
             .last()
-            .is_some_and(|message| message.content == "benchmark");
+            .is_some_and(|message| has_text(message, "benchmark"));
         let changed_call = request
             .messages
             .last()
-            .is_some_and(|message| message.content == "changed call");
+            .is_some_and(|message| has_text(message, "changed call"));
         self.observed.lock().unwrap().push(
             request
                 .messages
@@ -123,7 +156,14 @@ impl Provider for FakeProvider {
                             Role::Assistant => "assistant",
                             Role::Tool => "tool",
                         },
-                        message.content
+                        message
+                            .content
+                            .into_iter()
+                            .map(|part| match part {
+                                ContentPart::Text(text) => text,
+                                ContentPart::Image(url) => format!("[image:{}]", url.len()),
+                            })
+                            .collect::<String>()
                     )
                 })
                 .collect(),
@@ -528,7 +568,13 @@ impl Fixture {
         let metrics = Arc::new(Metrics::default());
         let gateway = Arc::new(Gateway::new(
             store.clone(),
-            HashMap::from([(llmproxy::core::ProviderKind::Codex, provider)]),
+            HashMap::from([
+                (llmproxy::core::ProviderKind::Codex, provider),
+                (
+                    llmproxy::core::ProviderKind::Anthropic,
+                    Arc::new(TextOnlyProvider),
+                ),
+            ]),
             Arc::new(ConfiguredPolicy),
             metrics.clone(),
             4,
@@ -552,9 +598,8 @@ impl Fixture {
         }
     }
 
-    async fn post(&self, endpoint: &str, body: Value) -> (StatusCode, String) {
-        let response = self
-            .app
+    async fn post_response(&self, endpoint: &str, body: Value) -> axum::response::Response {
+        self.app
             .clone()
             .oneshot(
                 Request::builder()
@@ -566,7 +611,11 @@ impl Fixture {
                     .unwrap(),
             )
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn post(&self, endpoint: &str, body: Value) -> (StatusCode, String) {
+        let response = self.post_response(endpoint, body).await;
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8(body.to_vec()).unwrap())
@@ -702,6 +751,127 @@ async fn authenticated_protocols_preserve_roles_and_account_usage() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+async fn image_parts_keep_their_position_in_messages_and_function_results() {
+    let fixture = Fixture::new().await;
+    let image = format!("data:image/png;base64,{}", "A".repeat(1024 * 1024));
+    let (status, body) = fixture.post("/v1/chat/completions",json!({"model":"test","messages":[
+        {"role":"user","content":[{"type":"text","text":"before"},{"type":"image_url","image_url":{"url":image,"detail":"high"}},{"type":"text","text":"after"}]}
+    ]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        fixture.observed.lock().unwrap()[0],
+        [format!("user:before[image:{}]after", image.len())]
+    );
+
+    let url = "https://example.com/map.png";
+    let result = "data:image/png;base64,AA==";
+    let (status, body) = fixture.post("/v1/responses",json!({"model":"test","input":[
+        {"role":"user","content":[{"type":"input_image","image_url":url},{"type":"input_text","text":"forecast"}]},
+        {"type":"function_call","call_id":"call_weather","name":"weather","arguments":"{}"},
+        {"type":"function_call_output","call_id":"call_weather","output":[{"type":"input_text","text":"sunny"},{"type":"input_image","image_url":result}]}
+    ]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        fixture.observed.lock().unwrap()[1],
+        [
+            format!("user:[image:{}]forecast", url.len()),
+            "assistant:".into(),
+            format!("tool:sunny[image:{}]", result.len())
+        ]
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn image_generation_and_edits_return_routed_image_data_and_record_usage() {
+    let fixture = Fixture::new().await;
+    let (status, body) = fixture
+        .post(
+            "/v1/images/generations",
+            json!({"model":"test","prompt":"a cat","n":2,"response_format":"url","size":"1024x1024","images":[{"image_url":"data:image/png;base64,AA=="}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body["data"],
+        json!([{"b64_json":"upstream-test:a cat:1024x1024:0"}])
+    );
+    assert!(body["created"].is_i64());
+    assert_eq!(body["usage"]["total_tokens"], 7);
+    let reference = format!("data:image/png;base64,{}", "A".repeat(2 * 1024 * 1024));
+    let (status, body) = fixture
+        .post(
+            "/v1/images/edits",
+            json!({"model":"test","prompt":"a dog","size":"auto","images":[{"image_url":reference}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body["data"][0]["b64_json"],
+        format!("upstream-test:a dog:auto:{}", reference.len())
+    );
+    for (endpoint, invalid) in [
+        (
+            "/v1/images/generations",
+            json!({"model":"test","prompt":" "}),
+        ),
+        ("/v1/images/edits", json!({"model":"test","prompt":"a cat"})),
+        (
+            "/v1/images/edits",
+            json!({"model":"test","prompt":"a cat","images":[]}),
+        ),
+        (
+            "/v1/images/edits",
+            json!({"model":"test","prompt":"a cat","images":[{"file_id":"file-1"}]}),
+        ),
+    ] {
+        let (status, body) = fixture.post(endpoint, invalid).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint} {body}");
+    }
+    sqlx::query("INSERT INTO provider_instances(id,account_id,kind,label) VALUES('text-only',$1,'anthropic','Text only')")
+        .bind(fixture.account_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO provider_models(provider_id,model,upstream_model) VALUES('text-only','text-only','upstream-text')")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let (status, body) = fixture
+        .post(
+            "/v1/images/generations",
+            json!({"model":"text-only","prompt":"a cat"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body["error"]["message"],
+        "Provider does not support image generation"
+    );
+    let requests: Vec<(String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT outcome,upstream_model,output_tokens FROM requests WHERE api_token_id=$1 ORDER BY started_at",
+    )
+    .bind(fixture.token_id)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        requests,
+        [
+            ("succeeded".to_owned(), "upstream-test".to_owned(), Some(2)),
+            ("succeeded".to_owned(), "upstream-test".to_owned(), Some(2)),
+            ("failed".to_owned(), "upstream-text".to_owned(), None)
+        ]
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn streams_have_stable_ids_ordered_events_and_correct_terminals() {
     let fixture = Fixture::new().await;
     let (status, body) = fixture.post("/v1/chat/completions", json!({"model":"test","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}})).await;
@@ -793,12 +963,42 @@ async fn streams_have_stable_ids_ordered_events_and_correct_terminals() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+async fn unsupported_options_are_ignored_and_supported_options_still_apply() {
+    let fixture = Fixture::new().await;
+    let (status, body) = fixture
+        .post(
+            "/v1/chat/completions",
+            json!({"model":"test","messages":[
+                {"role":"assistant","content":"hello","annotations":[{}],"status":"other"},
+                {"role":"user","content":[{"type":"text","text":"hi","extra":true}]}
+            ],"n":2,"stream_options":{"include_usage":true},"max_tokens":2,"max_completion_tokens":1,
+            "tools":[{"type":"unknown"}],"tool_choice":"required"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["choices"][0]["finish_reason"], "length");
+    assert_eq!(body["choices"].as_array().unwrap().len(), 1);
+
+    let (status, body) = fixture.post("/v1/responses",json!({"model":"test","input":"search","store":true,
+        "previous_response_id":"x","tools":[{"type":"web_search","filters":{}},{"type":"web_search_preview"}],
+        "tool_choice":{"type":"web_search"}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["store"],
+        false
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn invalid_requests_and_revoked_tokens_do_not_reach_providers() {
     let mut fixture = Fixture::new().await;
     for request in [
         json!({"model":"test","messages":[{"role":"tool","content":"hi"}]}),
         json!({"model":"test","messages":[{"role":"user","content":"hi"}],"temperature":3}),
-        json!({"model":"test","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"unsupported"}]}),
+        json!({"model":"test","messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"function","function":{"name":"missing"}}}),
         json!({"model":"test","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}),
         json!({"model":"test","messages":[],"n":2}),
         json!({"model":"test","messages":[{"role":"user","content":"hi"}],"max_tokens":0}),
@@ -807,8 +1007,8 @@ async fn invalid_requests_and_revoked_tokens_do_not_reach_providers() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
     for request in [
-        json!({"model":"test","input":"hi","store":true}),
-        json!({"model":"test","input":"hi","previous_response_id":"x"}),
+        json!({"model":"test","input":[{"role":"user","content":[{"type":"input_image","file_id":"file-1"}]}]}),
+        json!({"model":"test","input":[{"type":"unknown","role":"user","content":"hi"}]}),
     ] {
         assert_eq!(
             fixture.post("/v1/responses", request).await.0,
@@ -1137,19 +1337,42 @@ async fn json_logs_include_correlated_bodies_and_never_authentication_headers() 
         .finish();
     tracing::subscriber::set_global_default(subscriber).unwrap();
     let (collected,chat_sse,response_sse) = async {
-        let (status,collected) = fixture.post("/v1/chat/completions",json!({"model":"test","messages":[{"role":"user","content":"log input"}]})).await;
+        let (status,collected) = fixture.post("/v1/chat/completions",json!({"model":"test","messages":[{"role":"user","content":[{"type":"text","text":"log input"},{"type":"image_url","image_url":{"url":"data:image/png;base64,c2VjcmV0"}}]}]})).await;
         assert_eq!(status,StatusCode::OK,"{collected}");
         let (status,chat_sse) = fixture.post("/v1/chat/completions",json!({"model":"test","messages":[{"role":"user","content":"log stream"}],"stream":true})).await;
         assert_eq!(status,StatusCode::OK,"{chat_sse}");
-        let (status,response_sse) = fixture.post("/v1/responses",json!({"model":"test","input":"log stream","stream":true})).await;
+        let (status,response_sse) = fixture.post("/v1/responses",json!({"model":"test","input":"log stream","stream":true,"extra":{"image_url":"https://example.com/private.png"}})).await;
         assert_eq!(status,StatusCode::OK,"{response_sse}");
         assert_eq!(fixture.post("/v1/responses",json!({"model":"test","input":"setup error","stream":true})).await.0,StatusCode::BAD_REQUEST);
         assert_eq!(fixture.post("/v1/chat/completions",json!({"model":"test","messages":[{"role":"user","content":"fail"}]})).await.0,StatusCode::BAD_GATEWAY);
         assert_eq!(fixture.post_from(None,Some("Bearer secret-invalid-token"),None).await.0,StatusCode::UNAUTHORIZED);
         (collected,chat_sse,response_sse)
     }.await;
+    for (endpoint, request) in [
+        (
+            "/v1/chat/completions",
+            json!({"model":"test","messages":[{"role":"user","content":"fail"}],"stream":true}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model":"test","input":"fail","stream":true}),
+        ),
+    ] {
+        let (status, body) = fixture.post(endpoint, request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut partial = fixture.post_response(endpoint, request).await.into_body();
+        while let Some(frame) = partial.frame().await {
+            let data = frame.unwrap().into_data().unwrap();
+            if std::str::from_utf8(&data).unwrap().contains("hello ") {
+                break;
+            }
+        }
+        drop(partial);
+    }
     drain.finish().unwrap();
     let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(!logs.contains("c2VjcmV0"));
+    assert!(!logs.contains("private.png"));
     assert!(!logs.contains(&fixture.token));
     assert!(!logs.contains("secret-invalid-token"));
     assert!(!logs.to_lowercase().contains("authorization"));
@@ -1164,7 +1387,7 @@ async fn json_logs_include_correlated_bodies_and_never_authentication_headers() 
                 && event["fields"]["account_id"] == fixture.account_id.to_string()
         })
         .collect();
-    assert_eq!(requests.len(), 5, "{logs}");
+    assert_eq!(requests.len(), 9, "{logs}");
     for request in &requests {
         assert_eq!(
             request["fields"]["account_id"],
@@ -1174,46 +1397,58 @@ async fn json_logs_include_correlated_bodies_and_never_authentication_headers() 
     }
     let request: Value =
         serde_json::from_str(requests[0]["fields"]["body_json"].as_str().unwrap()).unwrap();
-    assert_eq!(request["messages"][0]["content"], "log input");
-    let response = events
-        .iter()
-        .find(|event| {
-            event["fields"]["event"] == "api_response"
-                && event["fields"]["account_id"] == fixture.account_id.to_string()
-        })
-        .unwrap();
-    assert_eq!(
-        response["fields"]["request_id"],
-        requests[0]["fields"]["request_id"]
-    );
-    assert_eq!(
-        response["fields"]["account_id"],
-        fixture.account_id.to_string()
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(response["fields"]["body_json"].as_str().unwrap()).unwrap(),
-        serde_json::from_str::<Value>(&collected).unwrap()
-    );
-    for (index, body) in [(1, chat_sse), (2, response_sse)] {
-        let logged: Vec<_> = events
-            .iter()
-            .filter(|event| {
-                event["fields"]["event"] == "api_response_chunk"
-                    && event["fields"]["request_id"] == requests[index]["fields"]["request_id"]
-            })
-            .map(|event| {
-                assert_eq!(
-                    event["fields"]["account_id"],
-                    fixture.account_id.to_string()
-                );
-                event["fields"]["body_json"].as_str().unwrap()
-            })
-            .collect();
-        let actual: Vec<_> = body
+    assert_eq!(request["messages"][0]["content"][0]["text"], "log input");
+    assert_eq!(request["messages"][0]["content"][1]["image_url"], "[image]");
+    assert!(!logs.contains("api_response_chunk"));
+    let logged = |index: usize| {
+        let id = &requests[index]["fields"]["request_id"];
+        let mut responses = events.iter().filter(|event| {
+            event["fields"]["event"] == "api_response" && event["fields"]["request_id"] == *id
+        });
+        let fields = &responses.next().expect("missing response log")["fields"];
+        assert!(
+            responses.next().is_none(),
+            "duplicate response log for {id}"
+        );
+        assert_eq!(fields["account_id"], fixture.account_id.to_string());
+        serde_json::from_str::<Value>(fields["body_json"].as_str().unwrap()).unwrap()
+    };
+    let mut chat: Value = serde_json::from_str(&collected).unwrap();
+    assert_eq!(logged(0), chat);
+    let first: Value = serde_json::from_str(
+        chat_sse
             .lines()
-            .filter_map(|line| line.strip_prefix("data: "))
-            .collect();
-        assert_eq!(logged, actual);
+            .next()
+            .unwrap()
+            .strip_prefix("data: ")
+            .unwrap(),
+    )
+    .unwrap();
+    chat["id"] = first["id"].clone();
+    chat["created"] = first["created"].clone();
+    assert_eq!(logged(1), chat);
+    let last: Value = serde_json::from_str(
+        response_sse
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(logged(2), last["response"]);
+
+    for (index, path) in [
+        (5, "/choices/0/message/content"),
+        (7, "/output/0/content/0/text"),
+    ] {
+        let failed = logged(index);
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["error"]["message"], "Controlled provider failure");
+        assert_eq!(failed.pointer(path).unwrap(), "hello world");
+        assert_eq!(failed["usage"]["total_tokens"], 7);
+        let cancelled = logged(index + 1);
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(cancelled.pointer(path).unwrap(), "hello ");
     }
     let error = events
         .iter()

@@ -29,7 +29,13 @@ enum Item {
     },
 }
 
+enum StreamProtocol {
+    Chat,
+    Responses,
+}
+
 struct Output {
+    pending_log: Option<StreamProtocol>,
     id: String,
     account_id: uuid::Uuid,
     created: i64,
@@ -44,6 +50,7 @@ struct Output {
 impl Output {
     fn new(stream: &GatewayStream, account_id: uuid::Uuid, model: String) -> Self {
         Self {
+            pending_log: None,
             id: stream.request_id.to_string(),
             account_id,
             created: stream.created_at.timestamp(),
@@ -56,13 +63,10 @@ impl Output {
         }
     }
 
-    fn sse(&self, body: String, name: Option<&str>) -> Result<Event, Infallible> {
-        tracing::info!(event = "api_response_chunk", request_id = %self.id, account_id = %self.account_id, body_json = %body);
-        let mut event = Event::default();
-        if let Some(name) = name {
-            event = event.event(name);
-        }
-        Ok(event.data(body))
+    fn log_stream(&mut self, body: &mut Value) {
+        // The client can drop the body immediately after receiving the terminal event.
+        self.pending_log = None;
+        tracing::info!(event = "api_response", request_id = %self.id, account_id = %self.account_id, body_json = %super::redact_images(body));
     }
 
     fn item(&self, index: usize, status: &str) -> Value {
@@ -107,7 +111,7 @@ impl Output {
         response
     }
 
-    fn chat_message(&self) -> Value {
+    fn chat(&self, finish: Option<&str>) -> Value {
         let mut text = String::new();
         let mut annotations = Vec::new();
         let mut calls = Vec::new();
@@ -135,7 +139,13 @@ impl Output {
         if !annotations.is_empty() {
             message["annotations"] = Value::Array(annotations);
         }
-        message
+        let mut response = json!({"id":format!("chatcmpl_{}",self.id),"object":"chat.completion","created":self.created,"model":self.model,
+            "choices":[{"index":0,"finish_reason":finish}]});
+        response["choices"][0]["message"] = message;
+        if self.usage.is_some() {
+            response["usage"] = usage_value(self.usage.as_ref(), false);
+        }
+        response
     }
 
     // Only Responses streaming needs per-delta events; other paths reuse assembly and validation.
@@ -282,6 +292,12 @@ impl Output {
                 }
             }
             ProviderEvent::Usage(usage) => self.usage = Some(usage),
+            ProviderEvent::Image(_) => {
+                return Err(ProxyError::new(
+                    ErrorKind::Upstream,
+                    "Unexpected image output",
+                ));
+            }
             ProviderEvent::Finished(_) => {
                 unreachable!("terminal events are handled by the response serializer")
             }
@@ -289,12 +305,7 @@ impl Output {
         Ok(events)
     }
 
-    fn completed_events(&self, reason: &FinishReason) -> Vec<Value> {
-        let status = if matches!(reason, FinishReason::Length) {
-            "incomplete"
-        } else {
-            "completed"
-        };
+    fn completed_items(&self, status: &str) -> Vec<Value> {
         let mut events = Vec::new();
         for (index, item) in self.items.iter().enumerate() {
             match item {
@@ -307,10 +318,30 @@ impl Output {
             }
             events.push(json!({"type":"response.output_item.done","output_index":index,"item":self.item(index,status)}));
         }
-        let mut completed = json!({"type":format!("response.{status}")});
-        completed["response"] = self.response(status);
-        events.push(completed);
         events
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        let mut body = match self.pending_log {
+            None => return,
+            Some(StreamProtocol::Chat) => {
+                let mut body = self.chat(None);
+                body["status"] = json!("cancelled");
+                body
+            }
+            Some(StreamProtocol::Responses) => self.response("cancelled"),
+        };
+        self.log_stream(&mut body);
+    }
+}
+
+fn chat_finish(reason: &FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Stop => "stop",
+        FinishReason::Length => "length",
+        FinishReason::ToolCalls => "tool_calls",
     }
 }
 
@@ -343,18 +374,7 @@ pub(super) async fn collect(
                         "completed"
                     })
                 } else {
-                    let finish = match reason {
-                        FinishReason::Stop => "stop",
-                        FinishReason::Length => "length",
-                        FinishReason::ToolCalls => "tool_calls",
-                    };
-                    let mut value = json!({"id":format!("chatcmpl_{}",output.id),"object":"chat.completion","created":output.created,"model":output.model,
-                        "choices":[{"index":0,"finish_reason":finish}]});
-                    value["choices"][0]["message"] = output.chat_message();
-                    if output.usage.is_some() {
-                        value["usage"] = usage_value(output.usage.as_ref(), false);
-                    }
-                    value
+                    output.chat(Some(chat_finish(&reason)))
                 };
                 tracing::info!(event = "api_response", request_id = %output.id, account_id = %output.account_id, body_json = %response);
                 return Ok(Json(response).into_response());
@@ -362,6 +382,38 @@ pub(super) async fn collect(
             event => {
                 output.apply(event, false)?;
             }
+        }
+    }
+    Err(ProxyError::new(
+        ErrorKind::Upstream,
+        "Provider stream ended without completion",
+    ))
+}
+
+pub(super) async fn image(
+    mut stream: GatewayStream,
+    account_id: uuid::Uuid,
+) -> Result<Response, ProxyError> {
+    let mut data = None;
+    let mut usage = None;
+    while let Some(event) = stream.next().await {
+        match event? {
+            ProviderEvent::Image(image) => data = Some(image),
+            ProviderEvent::Usage(value) => usage = Some(value),
+            ProviderEvent::Finished(_) => {
+                let data = data.ok_or_else(|| {
+                    ProxyError::new(ErrorKind::Upstream, "Provider returned no image")
+                })?;
+                // The payload is megabytes of base64, so the log records only its size.
+                tracing::info!(event = "api_response", request_id = %stream.request_id, %account_id, image_bytes = data.len());
+                let mut response =
+                    json!({"created":stream.created_at.timestamp(),"data":[{"b64_json":data}]});
+                if usage.is_some() {
+                    response["usage"] = usage_value(usage.as_ref(), true);
+                }
+                return Ok(Json(response).into_response());
+            }
+            _ => {}
         }
     }
     Err(ProxyError::new(
@@ -384,74 +436,67 @@ pub(super) async fn chat_stream(
         )
     })??;
     let mut stream = futures_util::stream::iter([Ok(first)]).chain(stream);
+    output.pending_log = Some(StreamProtocol::Chat);
     let body = async_stream::stream! {
         let mut initial = json!({"id":format!("chatcmpl_{}",output.id),"object":"chat.completion.chunk","created":output.created,"model":output.model,
             "choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]});
         if include_usage { initial["usage"] = Value::Null; }
-        yield output.sse(initial.to_string(),None);
-        while let Some(event) = stream.next().await {
-            let event = match event {
-                Ok(event) => event,
-                Err(error) => {
-                    yield output.sse(json!({"error":{"message":error.message,"type":error.kind.as_str(),"code":error.kind.as_str()}}).to_string(),None);
-                    return;
-                }
+        yield Ok::<_, Infallible>(Event::default().data(initial.to_string()));
+        let mut failure = loop {
+            let event = match stream.next().await {
+                Some(Ok(event)) => event,
+                Some(Err(error)) => break json!({"error":{"message":error.message,"type":error.kind.as_str(),"code":error.kind.as_str()}}),
+                None => break json!({"error":{"message":"Provider stream ended without completion","type":"upstream","code":"upstream"}}),
             };
             let (delta,finish) = match &event {
-                ProviderEvent::TextDelta(text) => (json!({"content":text}),Value::Null),
+                ProviderEvent::TextDelta(text) => (json!({"content":text}),None),
                 ProviderEvent::ToolCallDelta { index,id,name,arguments } => {
                     let mut call = json!({"index":index,"function":{"arguments":arguments}});
                     if let Some(id) = id { call["id"] = json!(id); call["type"] = json!("function"); }
                     if let Some(name) = name { call["function"]["name"] = json!(name); }
-                    (json!({"tool_calls":[call]}),Value::Null)
+                    (json!({"tool_calls":[call]}),None)
                 }
-                ProviderEvent::Citation { url,title,start_index,end_index } => (json!({"annotations":[{"type":"url_citation","url_citation":{"url":url,"title":title,"start_index":start_index,"end_index":end_index}}]}),Value::Null),
-                ProviderEvent::Finished(reason) => (json!({}),json!(match reason { FinishReason::Stop => "stop", FinishReason::Length => "length", FinishReason::ToolCalls => "tool_calls" })),
-                ProviderEvent::Usage(_) => {
-                    if let Err(error) = output.apply(event, false) {
-                        yield output.sse(json!({"error":{"message":error.message,"type":error.kind.as_str()}}).to_string(),None);
-                        return;
-                    }
-                    continue;
-                }
+                ProviderEvent::Citation { url,title,start_index,end_index } => (json!({"annotations":[{"type":"url_citation","url_citation":{"url":url,"title":title,"start_index":start_index,"end_index":end_index}}]}),None),
+                ProviderEvent::Finished(reason) => (json!({}),Some(chat_finish(reason))),
+                ProviderEvent::Usage(_) | ProviderEvent::Image(_) => (Value::Null,None),
                 ProviderEvent::WebSearch { .. } => continue,
             };
-            let terminal = !finish.is_null();
-            if matches!(event, ProviderEvent::ToolCallDelta { .. }) {
-                match output.apply(event, false) {
-                    Ok(_) => {},
-                    Err(error) => {
-                        yield output.sse(json!({"error":{"message":error.message,"type":error.kind.as_str()}}).to_string(),None);
-                        return;
-                    }
+            if finish.is_none() {
+                if let Err(error) = output.apply(event, false) {
+                    break json!({"error":{"message":error.message,"type":error.kind.as_str()}});
                 }
+                if delta.is_null() { continue; }
             }
             let mut chunk = json!({"id":format!("chatcmpl_{}",output.id),"object":"chat.completion.chunk","created":output.created,"model":output.model,
                 "choices":[{"index":0,"finish_reason":finish}]});
             chunk["choices"][0]["delta"] = delta;
             if include_usage { chunk["usage"] = Value::Null; }
-            yield output.sse(chunk.to_string(),None);
-            if terminal {
+            yield Ok(Event::default().data(chunk.to_string()));
+            if let Some(finish) = finish {
                 if include_usage && output.usage.is_some() {
-                    yield output.sse(json!({"id":format!("chatcmpl_{}",output.id),"object":"chat.completion.chunk","created":output.created,"model":output.model,"choices":[],"usage":usage_value(output.usage.as_ref(),false)}).to_string(),None);
+                    yield Ok(Event::default().data(json!({"id":format!("chatcmpl_{}",output.id),"object":"chat.completion.chunk","created":output.created,"model":output.model,"choices":[],"usage":usage_value(output.usage.as_ref(),false)}).to_string()));
                 }
-                yield output.sse("[DONE]".into(),None);
+                output.log_stream(&mut output.chat(Some(finish)));
+                yield Ok(Event::default().data("[DONE]"));
                 return;
             }
-        }
-        yield output.sse(json!({"error":{"message":"Provider stream ended without completion","type":"upstream","code":"upstream"}}).to_string(),None);
+        };
+        let mut response = output.chat(None);
+        response["status"] = json!("failed");
+        let event = Event::default().data(failure.to_string());
+        response["error"] = failure["error"].take();
+        output.log_stream(&mut response);
+        yield Ok(event);
     };
     Ok(Sse::new(body).into_response())
 }
 
-fn response_event(
-    mut value: Value,
-    sequence: &mut u64,
-    output: &Output,
-) -> Result<Event, Infallible> {
+fn response_event(value: &mut Value, sequence: &mut u64) -> Result<Event, Infallible> {
     value["sequence_number"] = json!(*sequence);
     *sequence += 1;
-    output.sse(value.to_string(), value["type"].as_str())
+    Ok(Event::default()
+        .event(value["type"].as_str().expect("response event type"))
+        .data(value.to_string()))
 }
 
 pub(super) async fn responses_stream(
@@ -467,32 +512,36 @@ pub(super) async fn responses_stream(
         )
     })??;
     let mut stream = futures_util::stream::iter([Ok(first)]).chain(stream);
+    output.pending_log = Some(StreamProtocol::Responses);
     let body = async_stream::stream! {
         let mut sequence = 0;
-        yield response_event(json!({"type":"response.created","response":output.response("in_progress")}),&mut sequence,&output);
-        yield response_event(json!({"type":"response.in_progress","response":output.response("in_progress")}),&mut sequence,&output);
-        while let Some(event) = stream.next().await {
-            let events = match event {
-                Ok(ProviderEvent::Finished(reason)) => {
-                    for event in output.completed_events(&reason) { yield response_event(event,&mut sequence,&output); }
-                    return;
+        yield response_event(&mut json!({"type":"response.created","response":output.response("in_progress")}),&mut sequence);
+        yield response_event(&mut json!({"type":"response.in_progress","response":output.response("in_progress")}),&mut sequence);
+        let (status, response) = loop {
+            let events = match stream.next().await {
+                Some(Ok(ProviderEvent::Finished(reason))) => {
+                    let status = if matches!(reason, FinishReason::Length) { "incomplete" } else { "completed" };
+                    for mut event in output.completed_items(status) { yield response_event(&mut event,&mut sequence); }
+                    break (status, output.response(status));
                 }
-                Ok(event) => output.apply(event, true),
-                Err(error) => Err(error),
+                Some(Ok(event)) => output.apply(event, true),
+                Some(Err(error)) => Err(error),
+                None => Err(ProxyError::new(ErrorKind::Upstream, "Provider stream ended without completion")),
             };
             match events {
-                Ok(events) => for event in events { yield response_event(event,&mut sequence,&output); },
+                Ok(events) => for mut event in events { yield response_event(&mut event,&mut sequence); },
                 Err(error) => {
                     let mut response = output.response("failed");
                     response["error"] = json!({"code":error.kind.as_str(),"message":error.message});
-                    yield response_event(json!({"type":"response.failed","response":response}),&mut sequence,&output);
-                    return;
+                    break ("failed", response);
                 }
             }
-        }
-        let mut response = output.response("failed");
-        response["error"] = json!({"code":"upstream","message":"Provider stream ended without completion"});
-        yield response_event(json!({"type":"response.failed","response":response}),&mut sequence,&output);
+        };
+        let mut terminal = json!({"type":format!("response.{status}")});
+        terminal["response"] = response;
+        let event = response_event(&mut terminal, &mut sequence);
+        output.log_stream(&mut terminal["response"]);
+        yield event;
     };
     Ok(Sse::new(body).into_response())
 }

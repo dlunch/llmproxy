@@ -14,8 +14,8 @@ use super::{auth_json, credentials_need_refresh};
 
 use crate::{
     core::{
-        ErrorKind, EventStream, FinishReason, InferenceRequest, Provider, ProviderEvent,
-        ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
+        ContentPart, ErrorKind, EventStream, FinishReason, ImageRequest, InferenceRequest,
+        Provider, ProviderEvent, ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
     },
     metrics::{Metrics, Stage},
     store::{CodexCredentials, PgStore, QuotaWindow},
@@ -24,6 +24,7 @@ use crate::{
 // Protocol follows openai/codex 091008729d5572712ac08964a9602eb71cf31428, codex-rs/login/src.
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_IMAGE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct CodexAuth {
@@ -250,8 +251,28 @@ pub struct CodexProvider {
     client: Client,
     auth: CodexAuth,
     responses_url: String,
+    image_generations_url: String,
+    image_edits_url: String,
     workers: TaskTracker,
     metrics: Arc<Metrics>,
+}
+
+// Image protocol follows openai/codex cc02805fc5bdf6690c3aae14678d5785c55909f8, codex-rs/codex-api/src/images.rs.
+#[derive(Deserialize)]
+struct ImageResponse {
+    data: Vec<ImageData>,
+    usage: Option<ImageUsage>,
+}
+
+#[derive(Deserialize)]
+struct ImageData {
+    b64_json: String,
+}
+
+#[derive(Deserialize)]
+struct ImageUsage {
+    input_tokens: u64,
+    output_tokens: u64,
 }
 
 impl CodexProvider {
@@ -259,14 +280,16 @@ impl CodexProvider {
         store: PgStore,
         client: Client,
         auth: CodexAuth,
-        responses_url: String,
+        base_url: &str,
         metrics: Arc<Metrics>,
     ) -> Self {
         Self {
             store,
             client,
             auth,
-            responses_url,
+            responses_url: format!("{base_url}/responses"),
+            image_generations_url: format!("{base_url}/images/generations"),
+            image_edits_url: format!("{base_url}/images/edits"),
             workers: TaskTracker::new(),
             metrics,
         }
@@ -299,6 +322,79 @@ impl CodexProvider {
             .await
             .map_err(|_| ProxyError::new(ErrorKind::UpstreamAuth, "Codex credential task failed"))?
     }
+
+    async fn request_credentials(
+        &self,
+        provider_id: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<CodexCredentials, ProxyError> {
+        if cancellation.is_cancelled() {
+            return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled"));
+        }
+        let timer = self.metrics.time_stage(Stage::CredentialRead);
+        let loaded = tokio::select! {
+            _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
+            result = self.store.codex_credentials(provider_id) => result,
+        };
+        drop(timer);
+        let credentials = loaded?;
+        if !credentials_need_refresh(credentials.expires_at, credentials.updated_at) {
+            return Ok(credentials);
+        }
+        let timer = self.metrics.time_stage(Stage::CredentialLock);
+        let locked = tokio::select! {
+            _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
+            result = self.store.lock_codex_credentials(provider_id) => result,
+        };
+        drop(timer);
+        let (transaction, current) = locked?;
+        tokio::select! {
+            _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
+            result = self.refresh_locked_credentials(provider_id, transaction, current, Stage::CredentialRefresh) => result,
+        }
+    }
+}
+
+async fn check_response(
+    store: &PgStore,
+    provider_id: &str,
+    login_generation: i64,
+    response: &reqwest::Response,
+) -> Result<(), ProxyError> {
+    store
+        .save_quota(
+            provider_id,
+            login_generation,
+            &quota_headers(response.headers()),
+        )
+        .await?;
+    if response.status().is_success() {
+        return Ok(());
+    }
+    let kind = match response.status() {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorKind::UpstreamAuth,
+        StatusCode::TOO_MANY_REQUESTS => ErrorKind::QuotaExceeded,
+        _ => ErrorKind::Upstream,
+    };
+    Err(ProxyError::new(kind, "Codex request rejected"))
+}
+
+fn content_parts(content: Vec<ContentPart>, text_type: &str) -> Value {
+    content
+        .into_iter()
+        .map(|part| match part {
+            ContentPart::Text(text) => {
+                let mut part = json!({"type":text_type});
+                part["text"] = Value::String(text);
+                part
+            }
+            ContentPart::Image(url) => {
+                let mut part = json!({"type":"input_image"});
+                part["image_url"] = Value::String(url);
+                part
+            }
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -325,26 +421,90 @@ impl Provider for CodexProvider {
         self.workers.wait().await;
     }
 
+    async fn generate_image(
+        &self,
+        provider_id: &str,
+        request: ImageRequest,
+        cancellation: CancellationToken,
+    ) -> Result<EventStream, ProxyError> {
+        let credentials = self.request_credentials(provider_id, &cancellation).await?;
+        let mut body = json!({"model":request.model, "prompt":request.prompt});
+        for (key, value) in [
+            ("size", request.size),
+            ("quality", request.quality),
+            ("background", request.background),
+        ] {
+            if let Some(value) = value {
+                body[key] = json!(value);
+            }
+        }
+        let mut url = &self.image_generations_url;
+        if !request.images.is_empty() {
+            url = &self.image_edits_url;
+            body["images"] = request
+                .images
+                .into_iter()
+                .map(|image| {
+                    let mut reference = json!({});
+                    reference["image_url"] = Value::String(image);
+                    reference
+                })
+                .collect();
+        }
+        // Codex CLI sends its turn ID here; a proxied request is its own turn.
+        let upstream = self
+            .client
+            .post(url)
+            .bearer_auth(&credentials.access_token)
+            .header("ChatGPT-Account-ID", &credentials.account_id)
+            .header("originator", "codex_cli_rs")
+            .header("x-codex-image-turn-id", uuid::Uuid::new_v4().to_string())
+            .json(&body);
+        let store = self.store.clone();
+        let provider_id = provider_id.to_owned();
+        // The request is sent from the stream so that generation time stays out of provider setup.
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut response = upstream.send().await
+                .map_err(|_| ProxyError::new(ErrorKind::Upstream, "Codex request failed"))?;
+            check_response(&store, &provider_id, credentials.login_generation, &response).await?;
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await
+                .map_err(|_| ProxyError::new(ErrorKind::Upstream, "Codex image response failed"))?
+            {
+                if body.len() + chunk.len() > MAX_IMAGE_RESPONSE_BYTES {
+                    Err(ProxyError::new(ErrorKind::Upstream, "Codex image response too large"))?;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let image: ImageResponse = serde_json::from_slice(&body)
+                .map_err(|_| ProxyError::new(ErrorKind::Upstream, "Invalid Codex image response"))?;
+            let data = image.data.into_iter().next().map(|data| data.b64_json)
+                .filter(|data| !data.is_empty())
+                .ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Codex returned no image"))?;
+            if let Some(usage) = image.usage {
+                yield ProviderEvent::Usage(Usage { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens });
+            }
+            yield ProviderEvent::Image(data);
+            yield ProviderEvent::Finished(FinishReason::Stop);
+        }))
+    }
+
     async fn infer(
         &self,
         provider_id: &str,
         request: InferenceRequest,
         cancellation: CancellationToken,
     ) -> Result<EventStream, ProxyError> {
-        if request.max_output_tokens.is_some()
-            || request.temperature.is_some()
-            || request.top_p.is_some()
-            || !request.stop.is_empty()
-        {
-            return Err(ProxyError::new(
-                ErrorKind::InvalidRequest,
-                "Codex does not support sampling, stop, or output limit options",
-            ));
-        }
         let mut input = Vec::with_capacity(request.messages.len());
-        for message in request.messages {
+        for mut message in request.messages {
             if matches!(message.role, Role::Tool) {
-                input.push(json!({"type":"function_call_output", "call_id":message.tool_call_id, "output":message.content}));
+                let mut item =
+                    json!({"type":"function_call_output", "call_id":message.tool_call_id});
+                item["output"] = match message.content.as_mut_slice() {
+                    [ContentPart::Text(text)] => Value::String(std::mem::take(text)),
+                    _ => content_parts(message.content, "input_text"),
+                };
+                input.push(item);
                 continue;
             }
             let (role, content_type) = match message.role {
@@ -354,7 +514,9 @@ impl Provider for CodexProvider {
                 Role::Tool => unreachable!(),
             };
             if !message.content.is_empty() || message.tool_calls.is_empty() {
-                input.push(json!({"type":"message", "role":role, "content":[{"type":content_type, "text":message.content}]}));
+                let mut item = json!({"type":"message", "role":role});
+                item["content"] = content_parts(message.content, content_type);
+                input.push(item);
             }
             for call in message.tool_calls {
                 input.push(json!({"type":"function_call", "call_id":call.id, "name":call.name, "arguments":call.arguments}));
@@ -384,29 +546,7 @@ impl Provider for CodexProvider {
             ToolChoice::Required => json!("required"),
             ToolChoice::Function(name) => json!({"type":"function", "name":name}),
         };
-        if cancellation.is_cancelled() {
-            return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled"));
-        }
-        let timer = self.metrics.time_stage(Stage::CredentialRead);
-        let loaded = tokio::select! {
-            _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
-            result = self.store.codex_credentials(provider_id) => result,
-        };
-        drop(timer);
-        let mut credentials = loaded?;
-        if credentials_need_refresh(credentials.expires_at, credentials.updated_at) {
-            let timer = self.metrics.time_stage(Stage::CredentialLock);
-            let locked = tokio::select! {
-                _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
-                result = self.store.lock_codex_credentials(provider_id) => result,
-            };
-            drop(timer);
-            let (transaction, current) = locked?;
-            credentials = tokio::select! {
-                _ = cancellation.cancelled() => return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
-                result = self.refresh_locked_credentials(provider_id, transaction, current, Stage::CredentialRefresh) => result?,
-            };
-        }
+        let credentials = self.request_credentials(provider_id, &cancellation).await?;
         let mut body = json!({"model":request.model, "stream":true, "store":false,
             "parallel_tool_calls":false, "reasoning":null, "include":[]});
         body["input"] = Value::Array(input);
@@ -419,20 +559,13 @@ impl Provider for CodexProvider {
                 .header("Accept", "text/event-stream").header("originator", "codex_cli_rs")
                 .json(&body).send() => response.map_err(|_| ProxyError::new(ErrorKind::Upstream, "Codex request failed"))?,
         };
-        let quotas = quota_headers(response.headers());
-        if !quotas.is_empty() {
-            self.store
-                .save_quota(provider_id, credentials.login_generation, &quotas)
-                .await?;
-        }
-        if !response.status().is_success() {
-            let kind = match response.status() {
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorKind::UpstreamAuth,
-                StatusCode::TOO_MANY_REQUESTS => ErrorKind::QuotaExceeded,
-                _ => ErrorKind::Upstream,
-            };
-            return Err(ProxyError::new(kind, "Codex request rejected"));
-        }
+        check_response(
+            &self.store,
+            provider_id,
+            credentials.login_generation,
+            &response,
+        )
+        .await?;
         let store = self.store.clone();
         let provider_id = provider_id.to_owned();
         let login_generation = credentials.login_generation;

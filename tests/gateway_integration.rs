@@ -5,8 +5,8 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use llmproxy::{
     core::{
-        EventStream, FinishReason, InferenceRequest, Message, Provider, ProviderEvent, ProxyError,
-        Role, Usage,
+        ContentPart, EventStream, FinishReason, InferenceRequest, Message, Provider, ProviderEvent,
+        ProxyError, Role, Usage,
     },
     gateway::{ConfiguredPolicy, Gateway, Route, RoutingPolicy},
     metrics::Metrics,
@@ -25,7 +25,7 @@ struct ScopedPolicy {
 impl RoutingPolicy for ScopedPolicy {
     fn select(
         &self,
-        request: &InferenceRequest,
+        model: &str,
         account: &llmproxy::core::RoutingContext,
         routes: &[Route],
         states: &[llmproxy::store::ProviderState],
@@ -40,7 +40,7 @@ impl RoutingPolicy for ScopedPolicy {
                 .iter()
                 .all(|state| self.owners[&state.provider_id] == account.usage.account_id)
         );
-        ConfiguredPolicy.select(request, account, routes, states)
+        ConfiguredPolicy.select(model, account, routes, states)
     }
 }
 #[async_trait]
@@ -51,9 +51,12 @@ impl Provider for FakeProvider {
         request: InferenceRequest,
         _: CancellationToken,
     ) -> Result<EventStream, ProxyError> {
-        if request.messages[0].content == "wait" {
+        let [ContentPart::Text(text)] = request.messages[0].content.as_slice() else {
+            panic!("expected text");
+        };
+        if text == "wait" {
             std::future::pending().await
-        } else if request.messages[0].content == "oversized-tool" {
+        } else if text == "oversized-tool" {
             Ok(Box::pin(futures_util::stream::iter([
                 Ok(ProviderEvent::ToolCallDelta {
                     index: 0,
@@ -63,18 +66,15 @@ impl Provider for FakeProvider {
                 }),
                 Ok(ProviderEvent::Finished(FinishReason::ToolCalls)),
             ])))
-        } else if matches!(
-            request.messages[0].content.as_str(),
-            "pause" | "usage-then-wait"
-        ) {
-            let wait = request.messages[0].content == "usage-then-wait";
+        } else if matches!(text.as_str(), "pause" | "usage-then-wait") {
+            let wait = text == "usage-then-wait";
             Ok(Box::pin(async_stream::stream! {
                 yield Ok(ProviderEvent::Usage(Usage { input_tokens: 1, output_tokens: 1 }));
                 if wait { std::future::pending::<()>().await; }
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 yield Ok(ProviderEvent::Finished(FinishReason::Stop));
             }))
-        } else if request.messages[0].content == "truncated" {
+        } else if text == "truncated" {
             Ok(Box::pin(futures_util::stream::iter([Ok(
                 ProviderEvent::Usage(Usage {
                     input_tokens: 1,
@@ -99,7 +99,7 @@ fn request(text: &str) -> InferenceRequest {
         model: "test".into(),
         messages: vec![Message {
             role: Role::User,
-            content: text.into(),
+            content: vec![ContentPart::Text(text.into())],
             tool_calls: vec![],
             tool_call_id: None,
         }],

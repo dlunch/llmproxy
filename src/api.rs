@@ -5,7 +5,7 @@ use std::{
 };
 
 mod output;
-use output::{chat_stream, collect, responses_stream};
+use output::{chat_stream, collect, image, responses_stream};
 
 use axum::{
     Extension, Json, Router,
@@ -20,13 +20,16 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     core::{
-        Credential, ErrorKind, FunctionDefinition, InferenceRequest, Message, Principal,
-        ProxyError, Role, Tool, ToolCall, ToolChoice,
+        ContentPart, Credential, ErrorKind, FunctionDefinition, ImageRequest, InferenceRequest,
+        Message, Principal, ProxyError, Role, Tool, ToolCall, ToolChoice,
     },
     gateway::Gateway,
     metrics::{Metrics, Stage},
     store::PgStore,
 };
+
+// Requests can carry inline base64 images.
+const INFERENCE_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -41,7 +44,15 @@ pub fn router(state: ApiState) -> Router {
         .route("/metrics", get(metrics))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/responses", post(responses))
-        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .route(
+            "/v1/images/generations",
+            post(|state, headers, peer, body| images(state, headers, peer, body, false)),
+        )
+        .route(
+            "/v1/images/edits",
+            post(|state, headers, peer, body| images(state, headers, peer, body, true)),
+        )
+        .layer(DefaultBodyLimit::max(INFERENCE_BODY_LIMIT))
         .with_state(state)
 }
 
@@ -94,38 +105,13 @@ impl ProxyError {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireMessage {
     role: String,
-    #[serde(default)]
-    content: Value,
     tool_calls: Option<Vec<WireToolCall>>,
     tool_call_id: Option<String>,
-    annotations: Option<Vec<ChatCitation>>,
-    #[serde(default)]
-    r#type: Option<String>,
-    id: Option<String>,
-    status: Option<String>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ChatCitation {
-    r#type: String,
-    url_citation: CitationFields,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CitationFields {
-    url: String,
-    title: String,
-    start_index: usize,
-    end_index: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireToolCall {
     id: String,
     r#type: String,
@@ -133,14 +119,12 @@ struct WireToolCall {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireCallFunction {
     name: String,
     arguments: String,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireFunction {
     name: String,
     description: Option<String>,
@@ -149,16 +133,14 @@ struct WireFunction {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct StreamOptions {
+    #[serde(default)]
     include_usage: bool,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ChatRequest {
     model: String,
-    messages: Vec<WireMessage>,
     #[serde(default)]
     stream: bool,
     stream_options: Option<StreamOptions>,
@@ -167,146 +149,147 @@ struct ChatRequest {
     temperature: Option<f64>,
     top_p: Option<f64>,
     stop: Option<Value>,
-    n: Option<u32>,
     tools: Option<Vec<Value>>,
     tool_choice: Option<Value>,
     web_search_options: Option<Value>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ResponsesRequest {
     model: String,
-    input: Value,
     instructions: Option<String>,
     #[serde(default)]
     stream: bool,
     max_output_tokens: Option<u32>,
     temperature: Option<f64>,
     top_p: Option<f64>,
-    store: Option<bool>,
     tools: Option<Vec<Value>>,
     tool_choice: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ImagesRequest {
+    model: String,
+    prompt: String,
+    size: Option<String>,
+    quality: Option<String>,
+    background: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ImageReference {
+    image_url: String,
 }
 
 fn invalid(message: &str) -> ProxyError {
     ProxyError::new(ErrorKind::InvalidRequest, message)
 }
 
-fn messages(input: Vec<WireMessage>, responses: bool) -> Result<Vec<Message>, ProxyError> {
-    if input.is_empty() {
-        return Err(invalid("At least one message is required"));
+fn message(item: &mut Value, responses: bool) -> Result<Message, ProxyError> {
+    let message = WireMessage::deserialize(&*item).map_err(|_| invalid("Invalid message"))?;
+    let role = match message.role.as_str() {
+        "system" => Role::System,
+        "developer" => Role::Developer,
+        "user" => Role::User,
+        "assistant" => Role::Assistant,
+        "tool" if !responses => Role::Tool,
+        _ => return Err(invalid("Unsupported message role")),
+    };
+    let mut tool_calls = Vec::new();
+    for call in message.tool_calls.unwrap_or_default() {
+        if responses || !matches!(role, Role::Assistant) || call.r#type != "function" {
+            return Err(invalid("Only assistant function tool calls are supported"));
+        }
+        validate_call(&call.id, &call.function.name, &call.function.arguments)?;
+        tool_calls.push(ToolCall {
+            id: call.id,
+            name: call.function.name,
+            arguments: call.function.arguments,
+        });
     }
-    input
-        .into_iter()
-        .map(|message| {
-            if message
-                .r#type
-                .as_deref()
-                .is_some_and(|kind| !responses || kind != "message")
-            {
-                return Err(invalid("Unsupported message type"));
+    if matches!(role, Role::Tool) != message.tool_call_id.is_some() {
+        return Err(invalid("tool_call_id is required only for tool messages"));
+    }
+    let content = match item.get_mut("content") {
+        None | Some(Value::Null) if !tool_calls.is_empty() => Vec::new(),
+        Some(value) => content(value, &role, responses)?,
+        None => return Err(invalid("Message content is required")),
+    };
+    Ok(Message {
+        role,
+        content,
+        tool_calls,
+        tool_call_id: message.tool_call_id,
+    })
+}
+
+fn content(
+    value: &mut Value,
+    role: &Role,
+    responses: bool,
+) -> Result<Vec<ContentPart>, ProxyError> {
+    let parts = match value {
+        Value::String(text) => return Ok(vec![ContentPart::Text(text.clone())]),
+        Value::Array(parts) => parts,
+        _ => return Err(invalid("Expected text or a content array")),
+    };
+    let mut content = Vec::with_capacity(parts.len());
+    for part in parts {
+        let url = match (responses, role, part["type"].as_str()) {
+            (false, _, Some("text"))
+            | (true, _, Some("input_text"))
+            | (true, Role::Assistant, Some("output_text")) => {
+                let text = part["text"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Expected text content"))?;
+                content.push(ContentPart::Text(text.to_owned()));
+                continue;
             }
-            if !responses && (message.id.is_some() || message.status.is_some()) {
-                return Err(invalid("Unsupported message fields"));
+            (false, Role::User, Some("image_url")) => part
+                .get_mut("image_url")
+                .and_then(|image| image.get_mut("url")),
+            (true, _, Some("input_image")) if part["file_id"].is_null() => {
+                part.get_mut("image_url")
             }
-            if message
-                .status
-                .as_deref()
-                .is_some_and(|status| !matches!(status, "completed" | "incomplete" | "in_progress"))
-            {
-                return Err(invalid("Unsupported message status"));
-            }
-            let role = match message.role.as_str() {
-                "system" => Role::System,
-                "developer" => Role::Developer,
-                "user" => Role::User,
-                "assistant" => Role::Assistant,
-                "tool" if !responses => Role::Tool,
-                _ => return Err(invalid("Unsupported message role")),
-            };
-            if let Some(annotations) = message.annotations {
-                if responses || !matches!(role, Role::Assistant) {
-                    return Err(invalid("Annotations belong to assistant messages"));
+            _ => return Err(invalid("Unsupported content part")),
+        };
+        let Some(Value::String(url)) = url else {
+            return Err(invalid("Expected an image URL"));
+        };
+        if !url.starts_with("https://")
+            && !url
+                .strip_prefix("data:image/")
+                .and_then(|url| url.split_once(";base64,"))
+                .is_some_and(|(format, data)| !format.is_empty() && !data.is_empty())
+        {
+            return Err(invalid("Expected an HTTPS or base64 image data URL"));
+        }
+        content.push(ContentPart::Image(std::mem::take(url)));
+    }
+    Ok(content)
+}
+
+// Ignored fields can also contain image references, for example an edit mask.
+fn redact_images(value: &mut Value) -> &Value {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                if matches!(key.as_str(), "image_url" | "b64_json") {
+                    *field = Value::String("[image]".into());
+                } else {
+                    redact_images(field);
                 }
-                for annotation in annotations {
-                    let citation = annotation.url_citation;
-                    let _ = citation.title;
-                    if annotation.r#type != "url_citation"
-                        || citation.url.is_empty()
-                        || citation.start_index > citation.end_index
-                    {
-                        return Err(invalid("Invalid URL citation"));
-                    }
-                }
             }
-            let mut tool_calls = Vec::new();
-            for call in message.tool_calls.unwrap_or_default() {
-                if responses || !matches!(role, Role::Assistant) || call.r#type != "function" {
-                    return Err(invalid("Only assistant function tool calls are supported"));
-                }
-                validate_call(&call.id, &call.function.name, &call.function.arguments)?;
-                tool_calls.push(ToolCall {
-                    id: call.id,
-                    name: call.function.name,
-                    arguments: call.function.arguments,
-                });
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_images(item);
             }
-            if matches!(role, Role::Tool) != message.tool_call_id.is_some() {
-                return Err(invalid("tool_call_id is required only for tool messages"));
-            }
-            let content = match message.content {
-                Value::Null if !tool_calls.is_empty() => String::new(),
-                Value::String(text) => text,
-                Value::Array(parts) => {
-                    let mut text = String::new();
-                    for part in parts {
-                        let object = part
-                            .as_object()
-                            .ok_or_else(|| invalid("Expected a text content part"))?;
-                        let kind = object.get("type").and_then(Value::as_str);
-                        let output_text = responses
-                            && matches!(role, Role::Assistant)
-                            && kind == Some("output_text");
-                        let supported = if responses {
-                            kind == Some("input_text") || output_text
-                        } else {
-                            kind == Some("text")
-                        };
-                        if !supported
-                            || object.keys().any(|key| {
-                                key != "type"
-                                    && key != "text"
-                                    && !(output_text && key == "annotations")
-                            })
-                        {
-                            return Err(invalid("Unsupported content part"));
-                        }
-                        if object
-                            .get("annotations")
-                            .is_some_and(|value| !value.is_array())
-                        {
-                            return Err(invalid("Invalid output text annotations"));
-                        }
-                        text.push_str(
-                            object
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| invalid("Expected text content"))?,
-                        );
-                    }
-                    text
-                }
-                _ => return Err(invalid("Expected text content")),
-            };
-            Ok(Message {
-                role,
-                content,
-                tool_calls,
-                tool_call_id: message.tool_call_id,
-            })
-        })
-        .collect()
+        }
+        Value::String(text) if text.starts_with("data:image/") => *text = "[image]".into(),
+        _ => {}
+    }
+    value
 }
 
 fn validate(request: &InferenceRequest) -> Result<(), ProxyError> {
@@ -371,22 +354,15 @@ fn tools(
         let kind = value
             .get("type")
             .and_then(Value::as_str)
-            .ok_or_else(|| invalid("Tool type is required"))?
-            .to_owned();
-        match kind.as_str() {
+            .ok_or_else(|| invalid("Tool type is required"))?;
+        match kind {
             "function" => {
                 let function = if responses {
                     value
+                } else {
+                    value
                         .as_object_mut()
                         .expect("tool has a type field")
-                        .remove("type");
-                    value
-                } else {
-                    let object = value.as_object_mut().expect("tool has a type field");
-                    if object.len() != 2 {
-                        return Err(invalid("Unsupported function tool fields"));
-                    }
-                    object
                         .remove("function")
                         .ok_or_else(|| invalid("Function definition is required"))?
                 };
@@ -410,61 +386,49 @@ fn tools(
                     strict: function.strict,
                 }));
             }
-            "web_search" | "web_search_preview" if responses => {
-                if value.as_object().expect("tool has a type field").len() != 1 || search {
-                    return Err(invalid("Unsupported or duplicate web search options"));
-                }
+            "web_search" | "web_search_preview" if responses && !search => {
                 tools.push(Tool::WebSearch);
                 search = true;
             }
-            _ => return Err(invalid("Unsupported tool type")),
+            _ => {}
         }
     }
     if let Some(options) = web_search {
-        if !options.as_object().is_some_and(|object| object.is_empty()) || search {
-            return Err(invalid("Only default web search options are supported"));
+        if !options.is_object() {
+            return Err(invalid("web_search_options must be an object"));
         }
         tools.push(Tool::WebSearch);
     }
     let choice = match choice {
         None => ToolChoice::Auto,
         Some(Value::String(value)) => match value.as_str() {
-            "auto" => ToolChoice::Auto,
             "none" => ToolChoice::None,
-            "required" => ToolChoice::Required,
-            _ => return Err(invalid("Unsupported tool_choice")),
+            "required" if !tools.is_empty() => ToolChoice::Required,
+            _ => ToolChoice::Auto,
         },
-        Some(value) if value.get("type").and_then(Value::as_str) == Some("function") => {
-            let name = if responses {
-                if value.as_object().expect("choice has a type field").len() != 2 {
-                    return Err(invalid("Unsupported tool_choice fields"));
-                }
-                value.get("name").and_then(Value::as_str)
-            } else {
-                if value.as_object().expect("choice has a type field").len() != 2
-                    || !value
-                        .get("function")
-                        .and_then(Value::as_object)
-                        .is_some_and(|object| object.len() == 1)
-                {
-                    return Err(invalid("Unsupported tool_choice fields"));
-                }
-                value
-                    .get("function")
-                    .and_then(|value| value.get("name"))
-                    .and_then(Value::as_str)
+        Some(value) => {
+            let kind = value
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("tool_choice requires a type"))?;
+            if kind != "function" {
+                return Ok((tools, ToolChoice::Auto));
             }
-            .ok_or_else(|| invalid("Function tool_choice requires a name"))?;
+            let function = if responses {
+                &value
+            } else {
+                &value["function"]
+            };
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("Function tool_choice requires a name"))?;
             if !names.contains(name) {
                 return Err(invalid("tool_choice references an undefined function"));
             }
             ToolChoice::Function(name.to_owned())
         }
-        _ => return Err(invalid("Unsupported tool_choice")),
     };
-    if tools.is_empty() && matches!(choice, ToolChoice::Required) {
-        return Err(invalid("Required tool_choice needs tools"));
-    }
     Ok((tools, choice))
 }
 
@@ -518,20 +482,16 @@ async fn chat(
         Credential::ApiToken(id) => Some(*id),
         Credential::AllowedIp { .. } => None,
     };
-    let (stream, request_body, model, streaming, include_usage) = async {
-        let Json(request_body) =
+    let (stream, mut request_body, model, streaming, include_usage) = async {
+        let Json(mut request_body) =
             body.map_err(|_| invalid("Invalid Chat Completions JSON request"))?;
         let body = ChatRequest::deserialize(&request_body)
-            .map_err(|_| invalid("Invalid or unsupported Chat Completions request"))?;
-        if body.n.is_some_and(|n| n != 1) {
-            return Err(invalid("Only n=1 is supported"));
-        }
-        if body.stream_options.is_some() && !body.stream {
-            return Err(invalid("stream_options requires stream=true"));
-        }
-        if body.max_tokens.is_some() && body.max_completion_tokens.is_some() {
-            return Err(invalid("Specify only one output token limit"));
-        }
+            .map_err(|_| invalid("Invalid Chat Completions request"))?;
+        let messages = request_body
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .filter(|messages| !messages.is_empty())
+            .ok_or_else(|| invalid("At least one message is required"))?;
         let stop = match body.stop {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::String(text)) if !text.is_empty() => vec![text],
@@ -554,7 +514,10 @@ async fn chat(
             tools,
             tool_choice,
             model: body.model.clone(),
-            messages: messages(body.messages, false)?,
+            messages: messages
+                .iter_mut()
+                .map(|item| message(item, false))
+                .collect::<Result<_, _>>()?,
             max_output_tokens: body.max_completion_tokens.or(body.max_tokens),
             temperature: body.temperature,
             top_p: body.top_p,
@@ -574,7 +537,7 @@ async fn chat(
     .await
     .inspect_err(|error| state.metrics.rejected(token_id, error.kind))?;
     let request_id = stream.request_id;
-    tracing::info!(event = "api_request", %request_id, %account_id, body_json = %request_body);
+    tracing::info!(event = "api_request", %request_id, %account_id, body_json = %redact_images(&mut request_body));
     let result = if streaming {
         chat_stream(stream, account_id, model, include_usage).await
     } else {
@@ -601,29 +564,26 @@ async fn responses(
         Credential::ApiToken(id) => Some(*id),
         Credential::AllowedIp { .. } => None,
     };
-    let (stream, request_body, model, streaming) = async {
-        let Json(request_body) = body.map_err(|_| invalid("Invalid Responses JSON request"))?;
+    let (stream, mut request_body, model, streaming) = async {
+        let Json(mut request_body) = body.map_err(|_| invalid("Invalid Responses JSON request"))?;
         let body = ResponsesRequest::deserialize(&request_body)
-            .map_err(|_| invalid("Invalid or unsupported Responses request"))?;
-        if body.store == Some(true) {
-            return Err(invalid("Stored responses are not supported"));
-        }
-        let mut input = match body.input {
-            Value::String(text) => vec![Message {
+            .map_err(|_| invalid("Invalid Responses request"))?;
+        let mut input = match request_body.get_mut("input") {
+            Some(Value::String(text)) => vec![Message {
                 role: Role::User,
-                content: text,
+                content: vec![ContentPart::Text(text.clone())],
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             }],
-            Value::Array(items) => response_messages(items)?,
-            _ => return Err(invalid("input must be text or an array of text messages")),
+            Some(Value::Array(items)) => response_messages(items)?,
+            _ => return Err(invalid("input must be text or an array of input items")),
         };
         if let Some(instructions) = body.instructions {
             input.insert(
                 0,
                 Message {
                     role: Role::System,
-                    content: instructions,
+                    content: vec![ContentPart::Text(instructions)],
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                 },
@@ -648,7 +608,7 @@ async fn responses(
     .await
     .inspect_err(|error| state.metrics.rejected(token_id, error.kind))?;
     let request_id = stream.request_id;
-    tracing::info!(event = "api_request", %request_id, %account_id, body_json = %request_body);
+    tracing::info!(event = "api_request", %request_id, %account_id, body_json = %redact_images(&mut request_body));
     let result = if streaming {
         responses_stream(stream, account_id, model).await
     } else {
@@ -657,69 +617,119 @@ async fn responses(
     Ok(result.unwrap_or_else(|error| error.api_response(Some((request_id, account_id)))))
 }
 
+async fn images(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Result<Json<Value>, JsonRejection>,
+    edit: bool,
+) -> Result<Response, ProxyError> {
+    let started = Instant::now();
+    let principal = authenticate(
+        &state,
+        &headers,
+        peer.map(|Extension(ConnectInfo(addr))| addr.ip()),
+    )
+    .await?;
+    let account_id = principal.account_id;
+    let token_id = match &principal.credential {
+        Credential::ApiToken(id) => Some(*id),
+        Credential::AllowedIp { .. } => None,
+    };
+    let (stream, mut request_body, reference_images) = async {
+        let Json(mut request_body) = body.map_err(|_| invalid("Invalid Images JSON request"))?;
+        let mut images = Vec::new();
+        let references = request_body
+            .as_object_mut()
+            .and_then(|body| body.remove("images"));
+        if edit {
+            let references = references.ok_or_else(|| invalid("images is required"))?;
+            let references: Vec<ImageReference> =
+                serde_json::from_value(references).map_err(|_| invalid("Invalid images"))?;
+            if references.is_empty()
+                || references
+                    .iter()
+                    .any(|image| image.image_url.trim().is_empty())
+            {
+                return Err(invalid("images must contain nonempty image URLs"));
+            }
+            images.extend(references.into_iter().map(|image| image.image_url));
+        }
+        let body = ImagesRequest::deserialize(&request_body)
+            .map_err(|_| invalid("Invalid Images request"))?;
+        if body.model.trim().is_empty() || body.prompt.trim().is_empty() {
+            return Err(invalid("model and prompt must not be empty"));
+        }
+        let reference_images = images.len();
+        let request = ImageRequest {
+            model: body.model,
+            prompt: body.prompt,
+            images,
+            size: body.size,
+            quality: body.quality,
+            background: body.background,
+        };
+        let stream = state
+            .gateway
+            .generate_image(principal, request, started)
+            .await?;
+        Ok::<_, ProxyError>((stream, request_body, reference_images))
+    }
+    .await
+    .inspect_err(|error| state.metrics.rejected(token_id, error.kind))?;
+    let request_id = stream.request_id;
+    tracing::info!(event = "api_request", %request_id, %account_id, reference_images, body_json = %redact_images(&mut request_body));
+    Ok(image(stream, account_id)
+        .await
+        .unwrap_or_else(|error| error.api_response(Some((request_id, account_id)))))
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct InputCall {
-    r#type: String,
     call_id: String,
     name: String,
     arguments: String,
-    id: Option<String>,
-    status: Option<String>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct InputResult {
-    r#type: String,
     call_id: String,
-    output: String,
-    id: Option<String>,
-    status: Option<String>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SearchHistory {
-    r#type: String,
     id: String,
     status: String,
-    action: Option<SearchAction>,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum SearchAction {
-    Search { query: String },
-}
-
-fn response_messages(items: Vec<Value>) -> Result<Vec<Message>, ProxyError> {
+fn response_messages(items: &mut [Value]) -> Result<Vec<Message>, ProxyError> {
     if items.is_empty() {
         return Err(invalid("At least one input item is required"));
     }
     let mut result = Vec::new();
     for item in items {
-        match item.get("type").and_then(Value::as_str) {
-            Some("web_search_call") => {
-                let search: SearchHistory = serde_json::from_value(item)
+        let kind = match item.get("type") {
+            None => "message",
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| invalid("Invalid input item type"))?,
+        };
+        match kind {
+            "web_search_call" => {
+                let search = SearchHistory::deserialize(&*item)
                     .map_err(|_| invalid("Unsupported web search history item"))?;
-                let _ = search.r#type;
                 if search.id.is_empty() || search.status != "completed" {
                     return Err(invalid("Only completed web search history is supported"));
                 }
-                if let Some(SearchAction::Search { query }) = search.action {
-                    let _ = query;
-                }
                 // Completed search metadata is informational; the following assistant text is the result.
             }
-            Some("function_call") => {
-                let call: InputCall = serde_json::from_value(item)
+            "function_call" => {
+                let call = InputCall::deserialize(&*item)
                     .map_err(|_| invalid("Invalid function_call item"))?;
-                let _ = (call.r#type, call.id, call.status);
                 validate_call(&call.call_id, &call.name, &call.arguments)?;
                 result.push(Message {
                     role: Role::Assistant,
-                    content: String::new(),
+                    content: Vec::new(),
                     tool_calls: vec![ToolCall {
                         id: call.call_id,
                         name: call.name,
@@ -728,21 +738,18 @@ fn response_messages(items: Vec<Value>) -> Result<Vec<Message>, ProxyError> {
                     tool_call_id: None,
                 });
             }
-            Some("function_call_output") => {
-                let output: InputResult = serde_json::from_value(item)
+            "function_call_output" => {
+                let output = InputResult::deserialize(&*item)
                     .map_err(|_| invalid("Invalid function_call_output item"))?;
-                let _ = (output.r#type, output.id, output.status);
                 result.push(Message {
                     role: Role::Tool,
-                    content: output.output,
+                    content: content(&mut item["output"], &Role::Tool, true)?,
                     tool_calls: Vec::new(),
                     tool_call_id: Some(output.call_id),
                 });
             }
-            _ => result.extend(messages(
-                vec![serde_json::from_value(item).map_err(|_| invalid("Unsupported input item"))?],
-                true,
-            )?),
+            "message" => result.push(message(item, true)?),
+            _ => return Err(invalid("Unsupported input item")),
         }
     }
     if result.is_empty() {

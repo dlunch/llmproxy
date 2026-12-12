@@ -13,8 +13,8 @@ use tokio_util::{
 use super::parse_usage;
 use crate::{
     core::{
-        ErrorKind, EventStream, FinishReason, InferenceRequest, Provider, ProviderEvent,
-        ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
+        ContentPart, ErrorKind, EventStream, FinishReason, InferenceRequest, Provider,
+        ProviderEvent, ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
     },
     metrics::{Metrics, Stage},
     store::PgStore,
@@ -48,6 +48,50 @@ impl AnthropicProvider {
     }
 }
 
+pub(super) fn system_text(content: Vec<ContentPart>) -> Result<String, ProxyError> {
+    content
+        .into_iter()
+        .map(|part| match part {
+            ContentPart::Text(text) => Ok(text),
+            ContentPart::Image(_) => Err(ProxyError::new(
+                ErrorKind::InvalidRequest,
+                "System and developer messages must contain only text for Claude",
+            )),
+        })
+        .collect()
+}
+
+pub(super) fn content_blocks(content: Vec<ContentPart>) -> Vec<Value> {
+    let mut blocks = Vec::with_capacity(content.len());
+    for part in content {
+        match part {
+            // The Messages API rejects empty text blocks.
+            ContentPart::Text(text) if text.is_empty() => continue,
+            ContentPart::Text(text) => {
+                let mut block = json!({"type":"text"});
+                block["text"] = Value::String(text);
+                blocks.push(block);
+            }
+            ContentPart::Image(mut url) => {
+                let mut block = json!({"type":"image"});
+                if let Some((media_type, data)) = url
+                    .strip_prefix("data:")
+                    .and_then(|url| url.split_once(";base64,"))
+                {
+                    block["source"] = json!({"type":"base64","media_type":media_type});
+                    url.drain(..url.len() - data.len());
+                    block["source"]["data"] = Value::String(url);
+                } else {
+                    block["source"] = json!({"type":"url"});
+                    block["source"]["url"] = Value::String(url);
+                }
+                blocks.push(block);
+            }
+        }
+    }
+    blocks
+}
+
 #[async_trait]
 impl Provider for AnthropicProvider {
     async fn infer(
@@ -56,15 +100,9 @@ impl Provider for AnthropicProvider {
         request: InferenceRequest,
         cancellation: CancellationToken,
     ) -> Result<EventStream, ProxyError> {
-        if request.temperature.is_some() || request.top_p.is_some() {
-            return Err(ProxyError::new(
-                ErrorKind::InvalidRequest,
-                "Anthropic API does not support temperature or top_p",
-            ));
-        }
         let mut system = Vec::new();
         let mut conversation = Vec::<(&str, Vec<Value>)>::new();
-        for message in request.messages {
+        for mut message in request.messages {
             let role = match message.role {
                 Role::System | Role::Developer => {
                     if !conversation.is_empty() {
@@ -73,19 +111,22 @@ impl Provider for AnthropicProvider {
                             "Anthropic requires system and developer messages before the conversation",
                         ));
                     }
-                    system.push(message.content);
+                    system.push(system_text(message.content)?);
                     continue;
                 }
                 Role::Assistant => "assistant",
                 Role::User | Role::Tool => "user",
             };
-            let mut blocks = Vec::new();
-            if matches!(message.role, Role::Tool) {
-                blocks.push(json!({"type":"tool_result","tool_use_id":message.tool_call_id,"content":message.content}));
-            } else if !message.content.is_empty() {
-                // The API rejects empty text blocks.
-                blocks.push(json!({"type":"text","text":message.content}));
-            }
+            let mut blocks = if matches!(message.role, Role::Tool) {
+                let mut result = json!({"type":"tool_result","tool_use_id":message.tool_call_id});
+                result["content"] = match message.content.as_mut_slice() {
+                    [ContentPart::Text(text)] => Value::String(std::mem::take(text)),
+                    _ => Value::Array(content_blocks(message.content)),
+                };
+                vec![result]
+            } else {
+                content_blocks(message.content)
+            };
             for call in message.tool_calls {
                 let input: Value = serde_json::from_str(&call.arguments).map_err(|_| {
                     ProxyError::new(

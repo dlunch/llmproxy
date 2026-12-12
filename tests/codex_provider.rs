@@ -80,8 +80,8 @@ async fn device_login_exchanges_code_and_refreshes_rotated_credentials() {
 use futures_util::StreamExt;
 use llmproxy::{
     core::{
-        ErrorKind, FinishReason, FunctionDefinition, InferenceRequest, Message, Provider,
-        ProviderEvent, Role, Tool, ToolCall, ToolChoice, WebSearchStatus,
+        ContentPart, ErrorKind, FinishReason, FunctionDefinition, ImageRequest, InferenceRequest,
+        Message, Provider, ProviderEvent, Role, Tool, ToolCall, ToolChoice, WebSearchStatus,
     },
     providers::codex::CodexProvider,
     store::PgStore,
@@ -99,25 +99,25 @@ fn request(model: &str) -> InferenceRequest {
         messages: vec![
             Message {
                 role: Role::Developer,
-                content: "Be concise".into(),
+                content: vec![ContentPart::Text("Be concise".into())],
                 tool_calls: vec![],
                 tool_call_id: None,
             },
             Message {
                 role: Role::User,
-                content: "Hello".into(),
+                content: vec![ContentPart::Text("Hello".into())],
                 tool_calls: vec![],
                 tool_call_id: None,
             },
             Message {
                 role: Role::Assistant,
-                content: "Hello back".into(),
+                content: vec![ContentPart::Text("Hello back".into())],
                 tool_calls: vec![],
                 tool_call_id: None,
             },
             Message {
                 role: Role::User,
-                content: "Again".into(),
+                content: vec![ContentPart::Text("Again".into())],
                 tool_calls: vec![],
                 tool_call_id: None,
             },
@@ -208,6 +208,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
             assert_eq!(headers["chatgpt-account-id"], "workspace-1");
             assert_eq!(body["stream"], true);
             assert_eq!(body["store"], false);
+            assert!(body.get("temperature").is_none());
             assert_eq!(body["input"][0]["role"], "developer");
             assert_eq!(body["input"][2]["role"], "assistant");
             assert_eq!(body["input"][2]["content"][0]["type"], "output_text");
@@ -217,8 +218,9 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
                 assert_eq!(body["tools"][1]["name"], "weather");
                 assert_eq!(body["tools"][1]["strict"], true);
                 assert_eq!(body["tool_choice"], json!({"type":"function","name":"weather"}));
+                assert_eq!(body["input"][3]["content"], json!([{"type":"input_text","text":"Again"},{"type":"input_image","image_url":"https://example.com/map.png"}]));
                 assert_eq!(body["input"][4], json!({"type":"function_call","call_id":"previous-call","name":"weather","arguments":"{}"}));
-                assert_eq!(body["input"][5], json!({"type":"function_call_output","call_id":"previous-call","output":"sunny"}));
+                assert_eq!(body["input"][5], json!({"type":"function_call_output","call_id":"previous-call","output":[{"type":"input_text","text":"sunny"},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}));
                 let call = json!({"type":"function_call","id":"fc-1","call_id":"call-1","name":"weather","arguments":"{\"city\":\"Seoul\"}"});
                 let events = [
                     json!({"type":"response.web_search_call.in_progress","item_id":"ws-1"}),
@@ -276,7 +278,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
         store.clone(),
         client.clone(),
         CodexAuth::new(client.clone(), url.clone()),
-        format!("{url}/responses"),
+        &url,
         metrics.clone(),
     ));
     let second_pool = sqlx::postgres::PgPoolOptions::new()
@@ -288,10 +290,11 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
         PgStore::new(second_pool.clone()),
         client.clone(),
         CodexAuth::new(client, url.clone()),
-        format!("{url}/responses"),
+        &url,
         metrics.clone(),
     );
     let mut system_request = request("ok");
+    system_request.temperature = Some(0.5);
     system_request.messages[0].role = Role::System;
     let (a, b) = tokio::join!(
         provider.infer(&provider_id, system_request, CancellationToken::new()),
@@ -429,6 +432,9 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
             .any(|window| window.key == "codex_secondary" && window.remaining_fraction == 0.75)
     );
     let mut tool_request = request("tools");
+    tool_request.messages[3]
+        .content
+        .push(ContentPart::Image("https://example.com/map.png".into()));
     tool_request.tools = vec![
         Tool::WebSearch,
         Tool::Function(FunctionDefinition {
@@ -441,7 +447,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
     tool_request.tool_choice = ToolChoice::Function("weather".into());
     tool_request.messages.push(Message {
         role: Role::Assistant,
-        content: String::new(),
+        content: vec![],
         tool_calls: vec![ToolCall {
             id: "previous-call".into(),
             name: "weather".into(),
@@ -451,7 +457,10 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
     });
     tool_request.messages.push(Message {
         role: Role::Tool,
-        content: "sunny".into(),
+        content: vec![
+            ContentPart::Text("sunny".into()),
+            ContentPart::Image("data:image/png;base64,AA==".into()),
+        ],
         tool_calls: vec![],
         tool_call_id: Some("previous-call".into()),
     });
@@ -508,6 +517,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
             }
             ProviderEvent::Usage(usage) => assert_eq!(usage.output_tokens, 8),
             ProviderEvent::TextDelta(delta) => text.push_str(&delta),
+            ProviderEvent::Image(_) => panic!("unexpected image"),
         }
     }
     assert_eq!(arguments, "{\"city\":\"Seoul\"}");
@@ -555,7 +565,6 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
         assert_eq!(failed, model != "incomplete", "{model}");
         assert_eq!(partial_usage, model == "failed", "{model}");
     }
-    let mut unsupported = request("not-called");
     for model in ["unauthorized", "rate-limited"] {
         let error = match provider
             .infer(&provider_id, request(model), CancellationToken::new())
@@ -570,10 +579,6 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
             (ErrorKind::UpstreamAuth, "unauthorized") | (ErrorKind::QuotaExceeded, "rate-limited")
         ));
     }
-    unsupported.temperature = Some(0.5);
-    assert!(
-        matches!(provider.infer(&provider_id, unsupported, CancellationToken::new()).await, Err(error) if matches!(error.kind, ErrorKind::InvalidRequest))
-    );
     let cancelled = CancellationToken::new();
     let mut stream = provider
         .infer(&provider_id, request("cancel"), cancelled.clone())
@@ -643,6 +648,144 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
         );
     }
     second_pool.close().await;
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL PostgreSQL"]
+async fn codex_image_requests_forward_options_and_map_upstream_results() {
+    let database_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let schema = format!("codex_test_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = database_url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let store = PgStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    let provider_id = format!("codex-test-{}", Uuid::new_v4());
+    let account_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO accounts(id,label) VALUES ($1,'codex fixture')")
+        .bind(account_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO provider_instances(id,account_id,kind,label) VALUES ($1,$2,'codex','Codex')",
+    )
+    .bind(&provider_id)
+    .bind(account_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO provider_credentials(provider_id,access_token,refresh_token,account_id,expires_at) VALUES ($1,'access','refresh','workspace-1',now()+interval '1 hour')")
+        .bind(&provider_id).execute(&pool).await.unwrap();
+    let app = Router::new().route(
+        "/images/generations",
+        post(|headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["authorization"], "Bearer access");
+            assert_eq!(headers["chatgpt-account-id"], "workspace-1");
+            assert!(headers.contains_key("x-codex-image-turn-id"));
+            match body["model"].as_str().unwrap() {
+                "rate-limited" => (axum::http::StatusCode::TOO_MANY_REQUESTS, "SECRET").into_response(),
+                "empty" => Json(json!({"created":1,"data":[]})).into_response(),
+                _ => {
+                    assert_eq!(body, json!({"model":"gpt-image-2","prompt":"a cat","size":"1024x1024"}));
+                    (
+                        [("x-codex-primary-used-percent", "25")],
+                        Json(json!({"created":1,"data":[{"b64_json":"aW1hZ2U="}],"output_format":"png",
+                            "usage":{"input_tokens":17,"output_tokens":1372,"total_tokens":1389}})),
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    )
+    .route(
+        "/images/edits",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(body, json!({"model":"gpt-image-2","prompt":"a cat","size":"1024x1024",
+                "images":[{"image_url":"data:image/png;base64,AA=="}]}));
+            Json(json!({"created":1,"data":[{"b64_json":"ZWRpdA=="}]}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let provider = CodexProvider::new(
+        store.clone(),
+        client.clone(),
+        CodexAuth::new(client, url.clone()),
+        &url,
+        Arc::new(llmproxy::metrics::Metrics::default()),
+    );
+    let image = |model: &str| ImageRequest {
+        model: model.into(),
+        prompt: "a cat".into(),
+        images: vec![],
+        size: Some("1024x1024".into()),
+        quality: None,
+        background: None,
+    };
+    let events: Vec<_> = provider
+        .generate_image(&provider_id, image("gpt-image-2"), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Ok(ProviderEvent::Usage(usage)),
+            Ok(ProviderEvent::Image(data)),
+            Ok(ProviderEvent::Finished(FinishReason::Stop))
+        ] if usage.input_tokens == 17 && usage.output_tokens == 1372 && data == "aW1hZ2U="
+    ));
+    let states = store.provider_states(account_id).await.unwrap();
+    assert_eq!(states[0].quota[0].key, "codex_primary");
+    assert_eq!(states[0].quota[0].remaining_fraction, 0.75);
+    let mut edit = image("gpt-image-2");
+    edit.images = vec!["data:image/png;base64,AA==".into()];
+    let events: Vec<_> = provider
+        .generate_image(&provider_id, edit, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Ok(ProviderEvent::Image(data)),
+            Ok(ProviderEvent::Finished(FinishReason::Stop))
+        ] if data == "ZWRpdA=="
+    ));
+    for (model, kind) in [
+        ("rate-limited", ErrorKind::QuotaExceeded),
+        ("empty", ErrorKind::Upstream),
+    ] {
+        let mut stream = provider
+            .generate_image(&provider_id, image(model), CancellationToken::new())
+            .await
+            .unwrap();
+        let error = stream.next().await.unwrap().err().unwrap();
+        assert_eq!(error.kind.as_str(), kind.as_str(), "{model}");
+        assert!(!error.message.contains("SECRET"));
+    }
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&admin)

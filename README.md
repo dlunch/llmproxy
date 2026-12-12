@@ -2,7 +2,8 @@
 
 A Rust subscription-backed LLM proxy with separate API, gateway, and provider modules.
 
-- `POST /v1/chat/completions` and `POST /v1/responses`, streaming or collected.
+- `POST /v1/chat/completions` and `POST /v1/responses` with ordered text and image input, streaming or collected.
+- `POST /v1/images/generations` and `POST /v1/images/edits` through Codex, returning one base64 image.
 - Codex OAuth and HTTP inference directly, without invoking Codex CLI.
 - Claude through the official [Claude Code](https://code.claude.com/docs/en/overview) executable using `claude -p`.
 - The Anthropic Messages API directly over HTTP with a stored API key.
@@ -145,6 +146,10 @@ Fresh credentials are read without an exclusive lock. PostgreSQL row locks coord
 
 Device login uses the same authentication entrypoint and client ID as the Codex CLI, without a CLI subprocess. The authentication implementation follows the [official Codex source](https://github.com/openai/codex/tree/091008729d5572712ac08964a9602eb71cf31428/codex-rs/login/src); device login must be enabled for the upstream account. The proxy uses `https://chatgpt.com/backend-api/codex/responses`, with subscription bearer and account headers. It does not switch to API-key billing or retry submitted inference automatically.
 
+Image generation uses `https://chatgpt.com/backend-api/codex/images/generations` with the same credentials. Route an alias to a Codex provider with an image `upstream_model` such as `gpt-image-2`, then send `{"model":"<alias>","prompt":"..."}` to `POST /v1/images/generations`. Optional `size`, `quality`, and `background` strings are forwarded unchanged. The response is `{"created":...,"data":[{"b64_json":"..."}]}` plus `usage` when the upstream reports it. Only Codex supports image generation and edits.
+
+`POST /v1/images/edits` takes the same JSON fields plus a required `images` array of `{"image_url":"..."}` references, typically base64 data URLs, and uses `https://chatgpt.com/backend-api/codex/images/edits`.
+
 ### Claude
 
 The container includes the official executable at `/usr/local/bin/claude`. For a host installation, follow the [official setup instructions](https://code.claude.com/docs/en/setup) and set `claude_executable` in `config.toml` to its absolute path. The management login flow stores the subscription credentials and account metadata needed by the executable.
@@ -175,11 +180,18 @@ curl http://127.0.0.1:8080/v1/responses \
   -d '{"model":"claude","input":"Find recent Rust news","tools":[{"type":"web_search"}]}'
 ```
 
-Set `LLMPROXY_API_TOKEN` to an issued inference token. Omit Authorization only from a configured account network. Chat Completions requests use `web_search_options: {}` for native search. Responses accepts `web_search` and `web_search_preview`. Search location/context/domain filter options are not implemented and return an error rather than being ignored.
+Set `LLMPROXY_API_TOKEN` to an issued inference token. Omit Authorization only from a configured account network. Chat Completions requests use `web_search_options: {}` for native search. Responses accepts `web_search` and `web_search_preview`. Repeated search tools enable one search tool with default settings. The proxy ignores location, context, and domain filters.
+
+All four inference routes accept JSON bodies up to **32 MiB**, including base64 data. To interleave images and text, send a user message with a `content` array. Each image URL must be HTTPS or an inline `data:image/png;base64,...` URL with the image's media type. File IDs are unsupported.
+
+- Chat Completions accepts `{"type":"text","text":"..."}` and `{"type":"image_url","image_url":{"url":"..."}}`. The proxy ignores `detail`.
+- Responses accepts `{"type":"input_text","text":"..."}` and `{"type":"input_image","image_url":"..."}`. A `function_call_output` item can also use these parts in its `output` array or supply a string.
 
 For client functions, use standard Chat Completions function tools and `assistant.tool_calls` / `tool` messages, or Responses `function` tools and `function_call` / `function_call_output` input items. The client executes the function; send its result in the next request together with the conversation history. The proxy does not persist Responses objects or support `previous_response_id` retrieval/chaining.
 
-The initial contract is text input/output, function tools, and search. Unsupported fields or modalities fail explicitly. Codex supports automatic/required/named function selection and strict schemas. Claude supports `tool_choice` auto/none; forced choices and strict function schemas are rejected. The Anthropic API provider supports every `tool_choice`, strict schemas, output limits, and stop sequences; models that reject forced choices return their upstream error, and `temperature`/`top_p` are rejected by its API version. Sampling and token-limit options are rejected when the subscription provider cannot honor them. Streaming failures never become successful terminal events; length-limited Responses use `response.incomplete`.
+Inference ignores unknown fields, unsupported options, and unrecognized tool types. Malformed requests, undefined function choices, and conversations that cannot be represented return HTTP 400. The proxy serves one result regardless of `n`, ignores `store`, and prefers `max_completion_tokens` over `max_tokens`. Unknown tool choices and `required` without tools fall back to `auto`.
+
+Codex and the Anthropic API support forced function selection and strict schemas. Claude Code treats forced choices as automatic and ignores `strict`. Only the Anthropic API forwards output limits and stop sequences. All three ignore `temperature` and `top_p`. Streaming failures never become successful terminal events; length-limited Responses use `response.incomplete`.
 
 Opaque reasoning items are not retained across requests. Function-call transport is covered by local fixtures, but equivalent reasoning context and live continuation across all Codex models have not been established.
 
@@ -217,7 +229,7 @@ ORDER BY started_at DESC;
 
 Routing reads stored `input_tokens`/`output_tokens` totals on `accounts` and `provider_instances`, avoiding a history scan on every request. A database trigger updates both totals atomically with request usage changes, including reported usage on failed or cancelled requests. Unknown usage contributes zero to routing totals while remaining null in request records. Counter updates briefly serialize completions for the same account. The usage-totals migration initializes existing data while holding a request writer lock; it does not discard history. Treat these totals as database-maintained fields.
 
-Stdout uses tracing's JSON format. Inference request/response body fields contain serialized JSON; streaming responses log each event, correlated by `request_id` and `account_id`. Request bodies and function arguments/results can contain sensitive application content, as requested; authentication headers and provider credentials are never added by the logger. Management request bodies are not logged. Configure stdout retention/access in your deployment. `RUST_LOG` controls filtering; the default includes `llmproxy=info`.
+Stdout uses tracing's JSON format. Inference logs correlate JSON bodies by `request_id` and `account_id`. Each SSE stream produces one `api_response` record with the assembled response and known usage. A mid-stream failure preserves partial output and error details with `status: "failed"`. A client disconnect preserves partial output with `status: "cancelled"`. Request logs replace image parts’ URLs with `[image]` and record edit references by count. Generated images are logged by size. Request bodies and function arguments/results can contain sensitive application content, as requested; authentication headers and provider credentials are never added by the logger. Management request bodies are not logged. Configure stdout retention/access in your deployment. `RUST_LOG` controls filtering; the default includes `llmproxy=info`.
 
 Log output runs on a dedicated worker with a bounded 256-record queue and a standard output buffer flushed between batches. Formatting still runs on the caller; a full queue applies backpressure instead of dropping records. Graceful shutdown drains queued output and reports sink failures. The queue bounds record count rather than bytes, and a stalled stdout sink can delay requests or shutdown.
 

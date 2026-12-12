@@ -10,8 +10,8 @@ use http_body_util::BodyExt;
 use llmproxy::{
     api::{self, ApiState},
     core::{
-        ErrorKind, EventStream, FinishReason, InferenceRequest, Provider, ProviderEvent,
-        ProviderKind, ProxyError, Usage,
+        ContentPart, ErrorKind, EventStream, FinishReason, InferenceRequest, Provider,
+        ProviderEvent, ProviderKind, ProxyError, Usage,
     },
     gateway::{ConfiguredPolicy, Gateway},
     management::{ManagementState, oauth::OAuthManager, router},
@@ -48,7 +48,7 @@ impl Provider for FakeProvider {
         let fail = request
             .messages
             .iter()
-            .any(|message| message.content == "fail");
+            .any(|message| matches!(message.content.as_slice(), [ContentPart::Text(text)] if text == "fail"));
         Ok(Box::pin(futures_util::stream::iter([
             Ok(ProviderEvent::TextDelta(request.model)),
             Ok(ProviderEvent::Usage(Usage {

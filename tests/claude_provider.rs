@@ -3,8 +3,8 @@ use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
 use futures_util::StreamExt;
 use llmproxy::{
     core::{
-        ErrorKind, FinishReason, FunctionDefinition, InferenceRequest, Message, Provider,
-        ProviderEvent, Role, Tool, ToolCall, ToolChoice, WebSearchStatus,
+        ContentPart, ErrorKind, FinishReason, FunctionDefinition, InferenceRequest, Message,
+        Provider, ProviderEvent, Role, Tool, ToolCall, ToolChoice, WebSearchStatus,
     },
     providers::claude::{ClaudeAuth, ClaudeProvider},
     store::PgStore,
@@ -236,7 +236,7 @@ fn request(model: &str) -> InferenceRequest {
         model: model.into(),
         messages: vec![Message {
             role: Role::User,
-            content: "hello".into(),
+            content: vec![ContentPart::Text("hello".into())],
             tool_calls: vec![],
             tool_call_id: None,
         }],
@@ -364,7 +364,12 @@ async fn subprocess_requires_successful_result_and_exit() {
 async fn parallel_function_handoff_preserves_calls_and_cumulative_search_usage() {
     let (dir, provider, pool) = fixture().await;
     let mut input = request("parallel");
+    input.messages[0]
+        .content
+        .push(ContentPart::Image("data:image/png;base64,AA==".into()));
     input.tools = vec![Tool::WebSearch, function()];
+    input.tool_choice = ToolChoice::Required;
+    input.max_output_tokens = Some(512);
     let mut stream = provider
         .infer("claude-main", input, CancellationToken::new())
         .await
@@ -440,6 +445,10 @@ async fn parallel_function_handoff_preserves_calls_and_cumulative_search_usage()
     );
     let capture: Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("capture.json")).unwrap()).unwrap();
+    assert_eq!(
+        capture["user"]["message"]["content"],
+        json!([{"type":"text","text":"hello"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}])
+    );
     assert_eq!(capture["functions"][0]["name"], "lookup_weather");
     assert_eq!(
         capture["functions"][0]["inputSchema"]["required"],
@@ -472,14 +481,14 @@ async fn history_keeps_function_calls_and_client_results_in_separate_roles() {
         0,
         Message {
             role: Role::System,
-            content: "Use the supplied weather data.".into(),
+            content: vec![ContentPart::Text("Use the supplied weather data.".into())],
             tool_calls: vec![],
             tool_call_id: None,
         },
     );
     input.messages.push(Message {
         role: Role::Assistant,
-        content: String::new(),
+        content: vec![],
         tool_calls: vec![ToolCall {
             id: "call-prior".into(),
             name: "lookup_weather".into(),
@@ -489,7 +498,10 @@ async fn history_keeps_function_calls_and_client_results_in_separate_roles() {
     });
     input.messages.push(Message {
         role: Role::Tool,
-        content: "sunny".into(),
+        content: vec![
+            ContentPart::Text("sunny".into()),
+            ContentPart::Image("https://example.com/map.png".into()),
+        ],
         tool_calls: vec![],
         tool_call_id: Some("call-prior".into()),
     });
@@ -512,7 +524,7 @@ async fn history_keeps_function_calls_and_client_results_in_separate_roles() {
     assert!(capture["user"].is_null());
     assert_eq!(
         capture["history"][2]["message"]["content"][0],
-        json!({"type":"tool_result","tool_use_id":"call-prior","content":[{"type":"text","text":"sunny"}]})
+        json!({"type":"tool_result","tool_use_id":"call-prior","content":[{"type":"text","text":"sunny"},{"type":"image","source":{"type":"url","url":"https://example.com/map.png"}}]})
     );
 }
 
@@ -703,14 +715,14 @@ async fn actual_cli_roundtrips_parallel_calls_against_a_local_messages_api() {
     followup.tools = vec![function()];
     followup.messages.push(Message {
         role: Role::Assistant,
-        content: String::new(),
+        content: vec![],
         tool_calls: calls,
         tool_call_id: None,
     });
     for (id, result) in [("toolu_seoul", "sunny"), ("toolu_busan", "cloudy")] {
         followup.messages.push(Message {
             role: Role::Tool,
-            content: result.into(),
+            content: vec![ContentPart::Text(result.into())],
             tool_calls: vec![],
             tool_call_id: Some(id.into()),
         });

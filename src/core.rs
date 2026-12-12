@@ -47,9 +47,14 @@ pub struct RoutingContext {
 
 pub struct Message {
     pub role: Role,
-    pub content: String,
+    pub content: Vec<ContentPart>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
+}
+
+pub enum ContentPart {
+    Text(String),
+    Image(String),
 }
 
 pub enum Role {
@@ -69,6 +74,16 @@ pub struct InferenceRequest {
     pub stop: Vec<String>,
     pub tools: Vec<Tool>,
     pub tool_choice: ToolChoice,
+}
+
+pub struct ImageRequest {
+    pub model: String,
+    pub prompt: String,
+    /// Reference image URLs; a request with references edits them instead of generating.
+    pub images: Vec<String>,
+    pub size: Option<String>,
+    pub quality: Option<String>,
+    pub background: Option<String>,
 }
 
 pub struct FunctionDefinition {
@@ -132,6 +147,8 @@ pub enum ProviderEvent {
         start_index: usize,
         end_index: usize,
     },
+    /// Base64-encoded image data.
+    Image(String),
     Usage(Usage),
     Finished(FinishReason),
 }
@@ -146,6 +163,18 @@ pub trait Provider: Send + Sync {
         request: InferenceRequest,
         cancellation: CancellationToken,
     ) -> Result<EventStream, ProxyError>;
+
+    async fn generate_image(
+        &self,
+        _provider_id: &str,
+        _request: ImageRequest,
+        _cancellation: CancellationToken,
+    ) -> Result<EventStream, ProxyError> {
+        Err(ProxyError::new(
+            ErrorKind::InvalidRequest,
+            "Provider does not support image generation",
+        ))
+    }
 
     async fn refresh_credentials(&self, _provider_id: &str) -> Result<(), ProxyError> {
         Ok(())

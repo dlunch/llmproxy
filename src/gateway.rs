@@ -7,7 +7,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, future::BoxFuture};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
@@ -15,8 +15,8 @@ use uuid::Uuid;
 pub use crate::store::{ProviderState, QuotaWindow};
 use crate::{
     core::{
-        Credential, ErrorKind, InferenceRequest, Principal, Provider, ProviderEvent, ProviderKind,
-        ProxyError, RoutingContext, RoutingStrategy, Usage,
+        Credential, ErrorKind, EventStream, ImageRequest, InferenceRequest, Principal, Provider,
+        ProviderEvent, ProviderKind, ProxyError, RoutingContext, RoutingStrategy, Usage,
     },
     metrics::{Metrics, Stage},
     store::{NewRequest, PgStore},
@@ -27,7 +27,7 @@ pub use crate::core::Route;
 pub trait RoutingPolicy: Send + Sync {
     fn select(
         &self,
-        request: &InferenceRequest,
+        model: &str,
         context: &RoutingContext,
         routes: &[Route],
         states: &[ProviderState],
@@ -39,7 +39,7 @@ pub struct ConfiguredPolicy;
 impl RoutingPolicy for ConfiguredPolicy {
     fn select(
         &self,
-        request: &InferenceRequest,
+        model: &str,
         context: &RoutingContext,
         routes: &[Route],
         states: &[ProviderState],
@@ -50,7 +50,7 @@ impl RoutingPolicy for ConfiguredPolicy {
         for (index, route) in routes
             .iter()
             .enumerate()
-            .filter(|(_, route)| route.model == request.model)
+            .filter(|(_, route)| route.model == model)
         {
             model_exists = true;
             if let Some(state) = states
@@ -153,16 +153,67 @@ impl Gateway {
         mut request: InferenceRequest,
         started: Instant,
     ) -> Result<GatewayStream, ProxyError> {
+        let model = std::mem::take(&mut request.model);
+        self.run(
+            principal,
+            &model,
+            started,
+            |provider, provider_id, upstream_model, cancellation| {
+                Box::pin(async move {
+                    request.model = upstream_model;
+                    provider.infer(&provider_id, request, cancellation).await
+                })
+            },
+        )
+        .await
+    }
+
+    pub async fn generate_image(
+        &self,
+        principal: Principal,
+        mut request: ImageRequest,
+        started: Instant,
+    ) -> Result<GatewayStream, ProxyError> {
+        let model = std::mem::take(&mut request.model);
+        self.run(
+            principal,
+            &model,
+            started,
+            |provider, provider_id, upstream_model, cancellation| {
+                Box::pin(async move {
+                    request.model = upstream_model;
+                    provider
+                        .generate_image(&provider_id, request, cancellation)
+                        .await
+                })
+            },
+        )
+        .await
+    }
+
+    async fn run(
+        &self,
+        principal: Principal,
+        model: &str,
+        started: Instant,
+        call: impl FnOnce(
+            Arc<dyn Provider>,
+            String,
+            String,
+            CancellationToken,
+        ) -> BoxFuture<'static, Result<EventStream, ProxyError>>
+        + Send
+        + 'static,
+    ) -> Result<GatewayStream, ProxyError> {
         let permit = self.concurrency.clone().try_acquire_owned().map_err(|_| {
             ProxyError::new(ErrorKind::Unavailable, "Proxy concurrency limit reached")
         })?;
         let routing_timer = self.metrics.time_stage(Stage::Routing);
         let (states, (context, mut routes)) = tokio::try_join!(
             self.store.provider_states(principal.account_id),
-            self.store
-                .routing_snapshot(principal.account_id, &request.model),
+            self.store.routing_snapshot(principal.account_id, model),
         )?;
-        let selected = self.policy.select(&request, &context, &routes, &states)?;
+        let selected = self.policy.select(model, &context, &routes, &states)?;
         let route = routes.swap_remove(selected);
         drop(routing_timer);
         let provider = self
@@ -184,14 +235,14 @@ impl Gateway {
                 token_id,
                 ip_range_id,
                 client_ip,
-                requested_model: &request.model,
+                requested_model: model,
                 provider_id: &route.provider_id,
                 upstream_model: &route.upstream_model,
                 started_at: created_at,
                 deadline_at: created_at + self.timeout,
             })
             .await?;
-        request.model = route.upstream_model;
+        let upstream_model = route.upstream_model;
         let provider_id = route.provider_id;
         let store = self.store.clone();
         let metrics = self.metrics.clone();
@@ -213,7 +264,7 @@ impl Gateway {
                     biased;
                     _ = &mut cancelled => return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
                     _ = &mut timed_out => return Err(ProxyError::new(ErrorKind::Timeout, "Request timed out")),
-                    result = provider.infer(&provider_id, request, task_cancellation.clone()) => result?,
+                    result = call(provider, provider_id.clone(), upstream_model, task_cancellation.clone()) => result?,
                 };
                 drop(preparation_timer);
                 loop {
@@ -243,6 +294,8 @@ impl Gateway {
                         ProviderEvent::Citation { url, title, .. } => {
                             output_bytes = output_bytes.saturating_add(url.len()).saturating_add(title.len());
                         }
+                        // Providers bound image payloads themselves; the limit below covers text output.
+                        ProviderEvent::Image(_) => {}
                         ProviderEvent::TextDelta(text) => {
                             if !first_text && !text.is_empty() {
                                 metrics.observe_stage(Stage::FirstText, started.elapsed());

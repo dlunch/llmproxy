@@ -32,6 +32,7 @@ use crate::core::{
     Role, Tool, ToolChoice, Usage, WebSearchStatus,
 };
 
+use super::anthropic::{content_blocks, system_text};
 use super::{auth_json, credentials_need_refresh, parse_usage};
 use crate::metrics::{Metrics, Stage};
 use crate::store::{ClaudeCredentials, PgStore, QuotaWindow};
@@ -398,25 +399,6 @@ impl Provider for ClaudeProvider {
         request: InferenceRequest,
         cancellation: CancellationToken,
     ) -> Result<EventStream, ProxyError> {
-        if request.max_output_tokens.is_some()
-            || request.temperature.is_some()
-            || request.top_p.is_some()
-            || !request.stop.is_empty()
-        {
-            return Err(ProxyError::new(
-                ErrorKind::InvalidRequest,
-                "Claude CLI does not support these sampling or output-limit options",
-            ));
-        }
-        if matches!(
-            request.tool_choice,
-            ToolChoice::Required | ToolChoice::Function(_)
-        ) {
-            return Err(ProxyError::new(
-                ErrorKind::InvalidRequest,
-                "Claude CLI supports tool_choice auto or none",
-            ));
-        }
         let tools_enabled = !matches!(request.tool_choice, ToolChoice::None);
         let search_enabled = tools_enabled
             && request
@@ -426,17 +408,9 @@ impl Provider for ClaudeProvider {
         let mut functions = Vec::new();
         let mut function_names = HashSet::new();
         for tool in &request.tools {
-            if let Tool::Function(function) = tool {
-                if function.strict == Some(true) {
-                    return Err(ProxyError::new(
-                        ErrorKind::InvalidRequest,
-                        "Claude CLI cannot guarantee strict function schemas",
-                    ));
-                }
-                if tools_enabled {
-                    function_names.insert(function.name.clone());
-                    functions.push(json!({"name":function.name,"description":function.description,"inputSchema":function.parameters}));
-                }
+            if tools_enabled && let Tool::Function(function) = tool {
+                function_names.insert(function.name.clone());
+                functions.push(json!({"name":function.name,"description":function.description,"inputSchema":function.parameters}));
             }
         }
         let credentials = self.credentials(provider_id, None, &cancellation).await?;
@@ -484,7 +458,7 @@ impl Provider for ClaudeProvider {
                             "Claude requires system and developer messages before the conversation",
                         ));
                     }
-                    system.push(message.content);
+                    system.push(system_text(message.content)?);
                 }
                 Role::User | Role::Assistant | Role::Tool => {
                     let role = if matches!(message.role, Role::Assistant) {
@@ -492,23 +466,21 @@ impl Provider for ClaudeProvider {
                     } else {
                         "user"
                     };
-                    let mut blocks = Vec::new();
+                    let mut blocks = content_blocks(message.content);
                     if matches!(message.role, Role::Tool) {
-                        blocks.push(json!({"type":"tool_result","tool_use_id":message.tool_call_id,"content":[{"type":"text","text":message.content}]}));
-                    } else {
-                        if !message.content.is_empty() {
-                            blocks.push(json!({"type":"text","text":message.content}));
-                        }
-                        for call in message.tool_calls {
-                            let input: Value =
-                                serde_json::from_str(&call.arguments).map_err(|_| {
-                                    ProxyError::new(
-                                        ErrorKind::InvalidRequest,
-                                        "Function call arguments must be JSON",
-                                    )
-                                })?;
-                            blocks.push(json!({"type":"tool_use","id":call.id,"name":format!("mcp__client__{}",call.name),"input":input}));
-                        }
+                        let mut result =
+                            json!({"type":"tool_result","tool_use_id":message.tool_call_id});
+                        result["content"] = Value::Array(blocks);
+                        blocks = vec![result];
+                    }
+                    for call in message.tool_calls {
+                        let input: Value = serde_json::from_str(&call.arguments).map_err(|_| {
+                            ProxyError::new(
+                                ErrorKind::InvalidRequest,
+                                "Function call arguments must be JSON",
+                            )
+                        })?;
+                        blocks.push(json!({"type":"tool_use","id":call.id,"name":format!("mcp__client__{}",call.name),"input":input}));
                     }
                     if let Some((previous_role, previous_blocks)) = conversation.last_mut()
                         && previous_role == role
@@ -533,7 +505,7 @@ impl Provider for ClaudeProvider {
             .iter()
             .any(|block| block["type"] == "tool_result");
         // Resume repair must see the matching results before Claude loads the transcript.
-        let last_content = if resume_with_results {
+        let mut last_content = if resume_with_results {
             conversation.push((last_role, last_content));
             None
         } else {
@@ -697,8 +669,10 @@ impl Provider for ClaudeProvider {
                         if message["response"]["subtype"] != "success" {
                             Err(ProxyError::new(ErrorKind::Upstream, "Claude initialization failed"))?;
                         }
-                        if let Some(last_content) = &last_content {
-                        write_message(stdin.as_mut().ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Unexpected Claude initialization"))?, &json!({"type":"user","message":{"role":"user","content":last_content},"parent_tool_use_id":null,"session_id":""})).await?;
+                        if let Some(content) = last_content.take() {
+                            let mut user = json!({"type":"user","message":{"role":"user"},"parent_tool_use_id":null,"session_id":""});
+                            user["message"]["content"] = Value::Array(content);
+                            write_message(stdin.as_mut().ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Unexpected Claude initialization"))?, &user).await?;
                         }
                     }
                     Some("control_request") if message["request"]["subtype"] == "oauth_token_refresh" => {
