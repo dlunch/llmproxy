@@ -1010,6 +1010,15 @@ tbody tr:last-child td {
   font-size: 12px;
 }
 
+.provider-actions button:only-child {
+  margin-left: auto;
+}
+
+.api-key-form {
+  margin-top: 24px;
+  border-top: 1px solid var(--border);
+}
+
 .routing-settings {
   display: grid;
   grid-template-columns: 1fr 1fr;

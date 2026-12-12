@@ -8,6 +8,7 @@ use llmproxy::{
     management::{ManagementState, oauth::OAuthManager},
     metrics::Metrics,
     providers::{
+        anthropic::AnthropicProvider,
         claude::{ClaudeAuth, ClaudeProvider},
         codex::{CodexAuth, CodexProvider},
         maintain_credentials,
@@ -89,6 +90,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 config.claude_executable,
                 store.clone(),
                 claude_auth,
+                metrics.clone(),
+            )) as Arc<dyn Provider>,
+        ),
+        (
+            ProviderKind::Anthropic,
+            Arc::new(AnthropicProvider::new(
+                store.clone(),
+                client.clone(),
+                "https://api.anthropic.com/v1/messages".into(),
                 metrics.clone(),
             )) as Arc<dyn Provider>,
         ),

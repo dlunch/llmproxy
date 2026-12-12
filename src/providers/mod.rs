@@ -1,3 +1,4 @@
+pub mod anthropic;
 pub mod claude;
 pub mod codex;
 
@@ -10,7 +11,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    core::{ErrorKind, Provider, ProviderKind, ProxyError},
+    core::{ErrorKind, Provider, ProviderKind, ProxyError, Usage},
     store::PgStore,
 };
 
@@ -98,4 +99,26 @@ pub(crate) async fn auth_json(mut response: Response) -> Result<Value, ProxyErro
     }
     serde_json::from_slice(&body)
         .map_err(|_| ProxyError::new(ErrorKind::UpstreamAuth, "Invalid OAuth response"))
+}
+
+/// Reads Anthropic Messages usage, counting cache reads and writes as input.
+pub(crate) fn parse_usage(value: &Value) -> Result<Option<Usage>, ProxyError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let invalid = || ProxyError::new(ErrorKind::Upstream, "Invalid Anthropic usage");
+    let input = value["input_tokens"].as_u64().ok_or_else(invalid)?;
+    let output = value["output_tokens"].as_u64().ok_or_else(invalid)?;
+    let mut total = input;
+    for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+        if let Some(value) = value.get(key).filter(|value| !value.is_null()) {
+            total = total
+                .checked_add(value.as_u64().ok_or_else(invalid)?)
+                .ok_or_else(invalid)?;
+        }
+    }
+    Ok(Some(Usage {
+        input_tokens: total,
+        output_tokens: output,
+    }))
 }

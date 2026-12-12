@@ -95,6 +95,7 @@ impl PgStore {
                 .fetch_optional(&mut *transaction)
                 .await?;
             }
+            ProviderKind::Anthropic => unreachable!("API-key providers never start a login"),
         }
         Ok((transaction, login))
     }

@@ -8,7 +8,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,6 +55,7 @@ pub fn router(state: ManagementState, dashboard_origin: Option<HeaderValue>) -> 
         .route("/api-tokens/{id}/metrics", get(token_metrics))
         .route("/providers", get(providers).post(register_provider))
         .route("/providers/{id}", get(provider).patch(update_provider))
+        .route("/providers/{id}/api-key", put(save_api_key))
         .route("/routing", get(routing).put(replace_routing))
         .merge(oauth::router())
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::session));
@@ -115,6 +116,12 @@ struct ProviderRequest {
 struct ProviderPatch {
     label: Option<String>,
     enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiKeyRequest {
+    api_key: String,
 }
 
 #[derive(Serialize)]
@@ -264,6 +271,38 @@ async fn update_provider(
             .update_provider(session.account_id, &id, label, body.enabled)
             .await?,
     ))
+}
+
+async fn save_api_key(
+    State(state): State<ManagementState>,
+    Extension(session): Extension<ManagementSession>,
+    Path(id): Path<String>,
+    body: Result<Json<ApiKeyRequest>, JsonRejection>,
+) -> Result<Json<ManagedProvider>, ProxyError> {
+    let body = read_json(body)?;
+    let api_key = body.api_key.trim();
+    // The key is sent verbatim as the x-api-key header value.
+    if api_key.is_empty()
+        || api_key.len() > 1024
+        || !api_key.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(ProxyError::new(
+            ErrorKind::InvalidRequest,
+            "API key must contain 1 to 1024 printable ASCII characters",
+        ));
+    }
+    let provider = state.store.owned_provider(session.account_id, &id).await?;
+    if provider.kind != ProviderKind::Anthropic {
+        return Err(ProxyError::new(
+            ErrorKind::InvalidRequest,
+            "Only Anthropic API providers accept an API key",
+        ));
+    }
+    state.store.save_anthropic_api_key(&id, api_key).await?;
+    Ok(Json(ManagedProvider {
+        authenticated: true,
+        ..provider
+    }))
 }
 
 async fn routing(

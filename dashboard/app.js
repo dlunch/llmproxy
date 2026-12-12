@@ -50,6 +50,9 @@ function explain(error) {
     "Provider not found": "Provider not found. Refresh the provider list.",
     "Duplicate model/provider mapping": "A route already exists for this model name and provider.",
     "A provider login is already processing": "Sign-in is already in progress for this provider. Please try again shortly.",
+    "API key must contain 1 to 1024 printable ASCII characters": "Enter the API key exactly as issued, without spaces.",
+    "Only Anthropic API providers accept an API key": "This provider signs in with a subscription account instead of an API key.",
+    "Anthropic API providers use an API key instead of a login": "This provider uses an API key. Save the key on its card.",
   };
   return messages[error.message] || error.message || "The request could not be completed. Please try again.";
 }
@@ -410,7 +413,7 @@ function renderTokenMetrics() {
 function renderProviders() {
   if (!state.providers) return;
   const list = document.getElementById("provider-list");
-  if (!state.providers.length) { empty(list, "No providers connected.", "Add Codex or Claude, then sign in."); return; }
+  if (!state.providers.length) { empty(list, "No providers connected.", "Add a provider, then sign in or save its API key."); return; }
   const existing = new Map([...list.querySelectorAll(".provider-card")].map((card) => [card.dataset.providerId, card]));
   const cards = [];
   for (const provider of state.providers) {
@@ -420,7 +423,8 @@ function renderProviders() {
       card.dataset.providerId = provider.id;
       const heading = element("div", "panel-heading");
       const kind = element("div", "provider-kind");
-      kind.append(element("span", "provider-icon", provider.kind === "codex" ? "O" : "C"), element("h2", "", provider.kind === "codex" ? "Codex" : "Claude"));
+      const [icon, title] = { codex: ["O", "Codex"], claude: ["C", "Claude"], anthropic: ["A", "Anthropic API"] }[provider.kind];
+      kind.append(element("span", "provider-icon", icon), element("h2", "", title));
       heading.append(kind);
       card.append(heading, element("span", "badge provider-state"));
       const form = element("form");
@@ -437,13 +441,16 @@ function renderProviders() {
       enabled.name = "enabled";
       enabledLabel.append(enabled, document.createTextNode("Use for model requests"));
       const actions = element("div", "provider-actions");
-      const login = element("button", "secondary", "Sign in");
-      login.type = "button";
-      login.dataset.action = "login";
-      login.addEventListener("click", () => openOAuth(state.providers.find((item) => item.id === provider.id)));
+      if (provider.kind !== "anthropic") {
+        const login = element("button", "secondary", "Sign in");
+        login.type = "button";
+        login.dataset.action = "login";
+        login.addEventListener("click", () => openOAuth(state.providers.find((item) => item.id === provider.id)));
+        actions.append(login);
+      }
       const save = element("button", "primary", "Save settings");
       save.type = "submit";
-      actions.append(login, save);
+      actions.append(save);
       const message = element("p", "form-message");
       message.id = `provider-message-${provider.id}`;
       message.setAttribute("role", "status");
@@ -466,6 +473,7 @@ function renderProviders() {
         });
       });
       card.append(form);
+      if (provider.kind === "anthropic") card.append(apiKeyForm(provider.id));
     }
     const input = card.querySelector("input[name=label]");
     const enabled = card.querySelector("input[name=enabled]");
@@ -474,12 +482,54 @@ function renderProviders() {
     if (enabled.dataset.saved === undefined || String(enabled.checked) === enabled.dataset.saved) enabled.checked = provider.enabled;
     enabled.dataset.saved = String(provider.enabled);
     const badge = card.querySelector(".provider-state");
-    badge.textContent = provider.authenticated ? "Credentials saved" : "Sign-in required";
     badge.className = `badge provider-state ${provider.authenticated ? "success" : "warning"}`;
-    card.querySelector("[data-action=login]").textContent = provider.authenticated ? "Sign in again" : "Sign in";
+    if (provider.kind === "anthropic") {
+      badge.textContent = provider.authenticated ? "API key saved" : "API key required";
+      card.querySelector("[data-action=api-key]").textContent = provider.authenticated ? "Replace API key" : "Save API key";
+    } else {
+      badge.textContent = provider.authenticated ? "Credentials saved" : "Sign-in required";
+      card.querySelector("[data-action=login]").textContent = provider.authenticated ? "Sign in again" : "Sign in";
+    }
     cards.push(card);
   }
   list.replaceChildren(...cards);
+}
+
+function apiKeyForm(providerId) {
+  const form = element("form", "api-key-form");
+  const label = element("label", "", "API key");
+  const input = element("input");
+  input.id = `provider-api-key-${providerId}`;
+  input.name = "api_key";
+  input.type = "password";
+  input.maxLength = 1024;
+  input.required = true;
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  label.htmlFor = input.id;
+  const actions = element("div", "provider-actions");
+  const save = element("button", "secondary");
+  save.type = "submit";
+  save.dataset.action = "api-key";
+  actions.append(save);
+  const message = element("p", "form-message");
+  message.id = `provider-key-message-${providerId}`;
+  message.setAttribute("role", "status");
+  message.hidden = true;
+  form.append(label, input, actions, message);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submit(form, message.id, async (data) => {
+      const updated = await api(`/providers/${encodeURIComponent(providerId)}/api-key`, { method: "PUT", body: { api_key: data.get("api_key") } });
+      input.value = "";
+      state.providerVersion += 1;
+      state.providers = state.providers.map((item) => item.id === updated.id ? updated : item);
+      renderProviders();
+      renderOverview();
+      showMessage(message.id, "API key saved. It cannot be viewed again.");
+    });
+  });
+  return form;
 }
 
 function markRoutingDirty() {
@@ -719,7 +769,7 @@ document.getElementById("provider-form").addEventListener("submit", (event) => {
     renderProviders();
     updateRouteProviders();
     renderOverview();
-    showMessage("provider-message", "Provider added. Sign in to connect your subscription account.");
+    showMessage("provider-message", provider.kind === "anthropic" ? "Provider added. Save its API key to connect it." : "Provider added. Sign in to connect your subscription account.");
   });
 });
 

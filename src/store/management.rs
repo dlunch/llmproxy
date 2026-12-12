@@ -232,7 +232,7 @@ impl PgStore {
         &self,
         account_id: Uuid,
     ) -> Result<Vec<ManagedProvider>, ProxyError> {
-        Ok(sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,CASE p.kind WHEN 'codex' THEN EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) WHEN 'claude' THEN EXISTS(SELECT 1 FROM claude_credentials c WHERE c.provider_id=p.id) END AS authenticated FROM provider_instances p WHERE p.account_id=$1 AND p.kind IS NOT NULL ORDER BY p.label,p.id")
+        Ok(sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,CASE p.kind WHEN 'codex' THEN EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) WHEN 'claude' THEN EXISTS(SELECT 1 FROM claude_credentials c WHERE c.provider_id=p.id) WHEN 'anthropic' THEN EXISTS(SELECT 1 FROM anthropic_credentials c WHERE c.provider_id=p.id) END AS authenticated FROM provider_instances p WHERE p.account_id=$1 AND p.kind IS NOT NULL ORDER BY p.label,p.id")
             .bind(account_id).fetch_all(&self.pool).await?)
     }
 
@@ -241,7 +241,7 @@ impl PgStore {
         account_id: Uuid,
         id: &str,
     ) -> Result<ManagedProvider, ProxyError> {
-        sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,CASE p.kind WHEN 'codex' THEN EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) WHEN 'claude' THEN EXISTS(SELECT 1 FROM claude_credentials c WHERE c.provider_id=p.id) END AS authenticated FROM provider_instances p WHERE p.id=$1 AND p.account_id=$2 AND p.kind IS NOT NULL")
+        sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,CASE p.kind WHEN 'codex' THEN EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) WHEN 'claude' THEN EXISTS(SELECT 1 FROM claude_credentials c WHERE c.provider_id=p.id) WHEN 'anthropic' THEN EXISTS(SELECT 1 FROM anthropic_credentials c WHERE c.provider_id=p.id) END AS authenticated FROM provider_instances p WHERE p.id=$1 AND p.account_id=$2 AND p.kind IS NOT NULL")
             .bind(id).bind(account_id).fetch_optional(&self.pool).await?
             .ok_or_else(|| ProxyError::new(ErrorKind::NotFound, "Provider not found"))
     }
@@ -271,6 +271,12 @@ impl PgStore {
             return Err(ProxyError::new(ErrorKind::NotFound, "Provider not found"));
         }
         self.owned_provider(account_id, id).await
+    }
+
+    pub async fn save_anthropic_api_key(&self, id: &str, api_key: &str) -> Result<(), ProxyError> {
+        sqlx::query("INSERT INTO anthropic_credentials(provider_id,api_key) VALUES ($1,$2) ON CONFLICT(provider_id) DO UPDATE SET api_key=EXCLUDED.api_key,updated_at=now()")
+            .bind(id).bind(api_key).execute(&self.pool).await?;
+        Ok(())
     }
 
     pub async fn routing_configuration(

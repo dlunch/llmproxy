@@ -5,6 +5,7 @@ A Rust subscription-backed LLM proxy with separate API, gateway, and provider mo
 - `POST /v1/chat/completions` and `POST /v1/responses`, streaming or collected.
 - Codex OAuth and HTTP inference directly, without invoking Codex CLI.
 - Claude through the official [Claude Code](https://code.claude.com/docs/en/overview) executable using `claude -p`.
+- The Anthropic Messages API directly over HTTP with a stored API key.
 - Client-defined function calls/results and native web search where the provider supports them.
 - Accounts with multiple API tokens and IP CIDRs; PostgreSQL request metadata and token usage belong to the account.
 - Email/password management sessions, signup codes, provider login, routing configuration, and per-token metrics.
@@ -46,7 +47,7 @@ docker run --rm --read-only --tmpfs /tmp \
   -p 127.0.0.1:8081:8080 llmproxy-dashboard
 ```
 
-Open `http://127.0.0.1:8081`. Its default `config.json` points directly to the API at `http://127.0.0.1:8080`. The dashboard supports signup/login, account settings, provider login/configuration, routing, and API tokens with usage statistics. Token secrets are shown once and are not saved in browser storage. To change the API address outside Helm, mount a `config.json` containing `{"apiUrl":"https://api.example.com"}` at `/usr/share/nginx/html/config.json`.
+Open `http://127.0.0.1:8081`. Its default `config.json` points directly to the API at `http://127.0.0.1:8080`. The dashboard supports signup/login, account settings, provider login or API keys and configuration, routing, and API tokens with usage statistics. Token secrets are shown once and are not saved in browser storage. To change the API address outside Helm, mount a `config.json` containing `{"apiUrl":"https://api.example.com"}` at `/usr/share/nginx/html/config.json`.
 
 For Kubernetes, create a database connection Secret using your usual Secret management process and choose two public origins under the same site. Set their actual addresses when installing the [Helm chart](charts/llmproxy/README.md); the following domains are examples:
 
@@ -99,17 +100,20 @@ Authenticated endpoints are scoped to the signed-in account. Prefix each path be
 | `GET /api-tokens/{id}/metrics` | Request outcomes, usage, and execution latency for that token |
 | `GET /providers`, `POST /providers` | List providers; register `{"kind":"codex","label":"Main"}` |
 | `GET /providers/{id}`, `PATCH /providers/{id}` | Read provider; update `label` or `enabled` |
+| `PUT /providers/{id}/api-key` | Store or replace an `anthropic` provider's key with `{"api_key":"..."}` |
 | `GET /routing`, `PUT /routing` | Read or atomically replace routing strategy and all model routes |
 
 API-token creation returns the plaintext `token` once. Store it securely; subsequent reads return only metadata. Multiple tokens can belong to one account, and revocation preserves request history and metrics. Token metrics sum reported usage, expose `missing_usage_requests`, and include cancelled or failed requests with usage. `mean_execution_latency_ms` averages the persisted request interval; it excludes client authentication and routing, unlike the end-to-end Prometheus request histogram.
 
 For inference, send `Authorization: Bearer <token>`. Without an Authorization header, a matching operator-provisioned CIDR authenticates the request. Among overlapping enabled accounts, the longest prefix wins; identical CIDRs cannot belong to multiple accounts. IPv4-mapped IPv6 peers are normalized. A supplied malformed, invalid, or revoked bearer token fails authentication even on an allowed IP. Disabled accounts cannot authenticate by either method or use management sessions.
 
-## Provider subscription setup
+## Provider setup
 
-Register a provider through `POST /management/providers` with `kind` set to `codex` or `claude`, a `label`, and optional `enabled` (default `true`). Keep the returned `id` for login and routing. An account can own multiple instances of either kind. Provider metadata never includes subscription credentials; `authenticated` reports whether credentials have been saved, not whether the upstream subscription remains valid.
+Register a provider through `POST /management/providers` with `kind` set to `codex`, `claude`, or `anthropic`, a `label`, and optional `enabled` (default `true`). Keep the returned `id` for login and routing. An account can own multiple instances of each kind. Provider metadata never includes credentials or API keys; `authenticated` reports whether credentials have been saved, not whether the upstream subscription or key remains valid.
 
-Start login with `POST /management/providers/{id}/logins`. The response includes the login `id`, `authorization_url`, expiry, and Codex's `user_code`. Open the URL and complete the provider's authorization steps. Submit completion to `POST /management/providers/{id}/logins/{login_id}/complete`:
+An `anthropic` provider has no login. Save its key with `PUT /management/providers/{id}/api-key`; the key must be 1 to 1024 printable ASCII characters after trimming surrounding whitespace. Saving again replaces it. The key is stored in PostgreSQL, never returned, and not checked upstream until inference uses it.
+
+For `codex` and `claude`, start login with `POST /management/providers/{id}/logins`. The response includes the login `id`, `authorization_url`, expiry, and Codex's `user_code`. Open the URL and complete the provider's authorization steps. Submit completion to `POST /management/providers/{id}/logins/{login_id}/complete`:
 
 - **Codex:** send `{}` to poll the device login, respecting `interval_seconds` and `next_poll_at`. A pending attempt returns HTTP 202; successful credential persistence returns 200.
 - **Claude:** send `{"code":"<authorization_code#state>"}` with the complete value from the authorization page. The server verifies state and completes the PKCE exchange.
@@ -123,7 +127,8 @@ Set model aliases with `PUT /management/routing`. This replaces the entire accou
   "strategy": "least_used",
   "routes": [
     {"model": "codex", "provider_id": "<Codex provider id>", "upstream_model": "gpt-5.4", "priority": 0},
-    {"model": "claude", "provider_id": "<Claude provider id>", "upstream_model": "claude-sonnet-4-6", "priority": 0}
+    {"model": "claude", "provider_id": "<Claude provider id>", "upstream_model": "claude-sonnet-4-6", "priority": 0},
+    {"model": "claude", "provider_id": "<Anthropic provider id>", "upstream_model": "claude-sonnet-4-6", "priority": 1}
   ]
 }
 ```
@@ -152,6 +157,10 @@ Each inference gets a private temporary working directory and a cleared process 
 
 Conversation history is resumed from a private temporary JSONL transcript, preserving assistant messages and function results. The transcript is deleted when the request finishes; session persistence is disabled. Function calls are handed back after the complete assistant turn, and the CLI is stopped before executing client functions. Search remains provider-executed. Claude's own agent context/reminders can still differ from a raw model API, and administrator-managed Claude policies still apply.
 
+### Anthropic API
+
+The proxy streams `https://api.anthropic.com/v1/messages` with the provider's key in `x-api-key` and `anthropic-version: 2026-10-21`, without a subprocess. Requests omit thinking, cache, and beta options. `max_tokens` defaults to 64,000 when the client sets no output limit. Native search uses the `web_search_20250305` server tool; when the server-side search loop pauses a turn, the proxy resends the request with the paused assistant content and continues the same client stream, summing usage across those requests. Upstream 400 and 413 messages are returned to the client as `invalid_request`; 401/403 map to `upstream_auth` and 429 to `quota_exceeded`. Submitted inference is not retried, and no quota windows are recorded.
+
 ## Requests
 
 ```sh
@@ -170,7 +179,7 @@ Set `LLMPROXY_API_TOKEN` to an issued inference token. Omit Authorization only f
 
 For client functions, use standard Chat Completions function tools and `assistant.tool_calls` / `tool` messages, or Responses `function` tools and `function_call` / `function_call_output` input items. The client executes the function; send its result in the next request together with the conversation history. The proxy does not persist Responses objects or support `previous_response_id` retrieval/chaining.
 
-The initial contract is text input/output, function tools, and search. Unsupported fields or modalities fail explicitly. Codex supports automatic/required/named function selection and strict schemas. Claude supports `tool_choice` auto/none; forced choices and strict function schemas are rejected. Sampling and token-limit options are rejected when the subscription provider cannot honor them. Streaming failures never become successful terminal events; length-limited Responses use `response.incomplete`.
+The initial contract is text input/output, function tools, and search. Unsupported fields or modalities fail explicitly. Codex supports automatic/required/named function selection and strict schemas. Claude supports `tool_choice` auto/none; forced choices and strict function schemas are rejected. The Anthropic API provider supports every `tool_choice`, strict schemas, output limits, and stop sequences; models that reject forced choices return their upstream error, and `temperature`/`top_p` are rejected by its API version. Sampling and token-limit options are rejected when the subscription provider cannot honor them. Streaming failures never become successful terminal events; length-limited Responses use `response.incomplete`.
 
 Opaque reasoning items are not retained across requests. Function-call transport is covered by local fixtures, but equivalent reasoning context and live continuation across all Codex models have not been established.
 

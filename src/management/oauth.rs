@@ -138,6 +138,12 @@ impl OAuthManager {
                 login.expires_at = browser.expires_at;
                 browser.authorization_url
             }
+            ProviderKind::Anthropic => {
+                return Err(ProxyError::new(
+                    ErrorKind::InvalidRequest,
+                    "Anthropic API providers use an API key instead of a login",
+                ));
+            }
         };
         self.store
             .replace_provider_login(account_id, &login)
@@ -200,6 +206,7 @@ impl OAuthManager {
                     })?;
                 Some(code.to_owned())
             }
+            ProviderKind::Anthropic => unreachable!("API-key providers never start a login"),
         };
         if !self
             .store
@@ -292,6 +299,7 @@ impl OAuthManager {
                 )
                 .await
                 .map(|credentials| Some(LoginCredentials::Claude(credentials))),
+            ProviderKind::Anthropic => unreachable!("API-key providers never start a login"),
         };
         match result {
             Ok(Some(credentials)) => {

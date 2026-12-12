@@ -32,7 +32,7 @@ use crate::core::{
     Role, Tool, ToolChoice, Usage, WebSearchStatus,
 };
 
-use super::{auth_json, credentials_need_refresh};
+use super::{auth_json, credentials_need_refresh, parse_usage};
 use crate::metrics::{Metrics, Stage};
 use crate::store::{ClaudeCredentials, PgStore, QuotaWindow};
 
@@ -877,31 +877,4 @@ async fn write_message(stdin: &mut ChildStdin, message: &Value) -> Result<(), Pr
         .write_all(line.as_bytes())
         .await
         .map_err(|_| ProxyError::new(ErrorKind::Upstream, "Cannot write Claude request"))
-}
-
-fn parse_usage(value: &Value) -> Result<Option<Usage>, ProxyError> {
-    if value.is_null() {
-        return Ok(None);
-    }
-    let input = value["input_tokens"]
-        .as_u64()
-        .ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid Claude usage"))?;
-    let output = value["output_tokens"]
-        .as_u64()
-        .ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid Claude usage"))?;
-    let mut total = input;
-    for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
-        if let Some(value) = value.get(key) {
-            total =
-                total
-                    .checked_add(value.as_u64().ok_or_else(|| {
-                        ProxyError::new(ErrorKind::Upstream, "Invalid Claude usage")
-                    })?)
-                    .ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid Claude usage"))?;
-        }
-    }
-    Ok(Some(Usage {
-        input_tokens: total,
-        output_tokens: output,
-    }))
 }

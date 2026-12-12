@@ -285,6 +285,19 @@ impl PgStore {
         Ok(())
     }
 
+    pub async fn anthropic_api_key(&self, provider_id: &str) -> Result<String, ProxyError> {
+        sqlx::query_scalar("SELECT api_key FROM anthropic_credentials WHERE provider_id=$1")
+            .bind(provider_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| {
+                ProxyError::new(
+                    ErrorKind::UpstreamAuth,
+                    "Anthropic API key is not configured",
+                )
+            })
+    }
+
     pub async fn claude_credentials(
         &self,
         provider_id: &str,

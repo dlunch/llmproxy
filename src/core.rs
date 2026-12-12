@@ -29,6 +29,7 @@ pub struct AccountUsage {
 pub enum ProviderKind {
     Codex,
     Claude,
+    Anthropic,
 }
 
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize, sqlx::Type)]

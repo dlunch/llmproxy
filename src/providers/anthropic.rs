@@ -1,0 +1,611 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures_util::{StreamExt, TryStreamExt};
+use reqwest::{Client, Response, StatusCode};
+use serde_json::{Value, json};
+use tokio_util::{
+    codec::{FramedRead, LinesCodec, LinesCodecError},
+    io::StreamReader,
+    sync::CancellationToken,
+};
+
+use super::parse_usage;
+use crate::{
+    core::{
+        ErrorKind, EventStream, FinishReason, InferenceRequest, Provider, ProviderEvent,
+        ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
+    },
+    metrics::{Metrics, Stage},
+    store::PgStore,
+};
+
+const API_VERSION: &str = "2026-10-21";
+// The API requires max_tokens; this is the largest value every current model accepts.
+const DEFAULT_MAX_TOKENS: u32 = 64000;
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+pub struct AnthropicProvider {
+    store: PgStore,
+    client: Client,
+    messages_url: String,
+    metrics: Arc<Metrics>,
+}
+
+impl AnthropicProvider {
+    pub fn new(
+        store: PgStore,
+        client: Client,
+        messages_url: String,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self {
+            store,
+            client,
+            messages_url,
+            metrics,
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for AnthropicProvider {
+    async fn infer(
+        &self,
+        provider_id: &str,
+        request: InferenceRequest,
+        cancellation: CancellationToken,
+    ) -> Result<EventStream, ProxyError> {
+        if request.temperature.is_some() || request.top_p.is_some() {
+            return Err(ProxyError::new(
+                ErrorKind::InvalidRequest,
+                "Anthropic API does not support temperature or top_p",
+            ));
+        }
+        let mut system = Vec::new();
+        let mut conversation = Vec::<(&str, Vec<Value>)>::new();
+        for message in request.messages {
+            let role = match message.role {
+                Role::System | Role::Developer => {
+                    if !conversation.is_empty() {
+                        return Err(ProxyError::new(
+                            ErrorKind::InvalidRequest,
+                            "Anthropic requires system and developer messages before the conversation",
+                        ));
+                    }
+                    system.push(message.content);
+                    continue;
+                }
+                Role::Assistant => "assistant",
+                Role::User | Role::Tool => "user",
+            };
+            let mut blocks = Vec::new();
+            if matches!(message.role, Role::Tool) {
+                blocks.push(json!({"type":"tool_result","tool_use_id":message.tool_call_id,"content":message.content}));
+            } else if !message.content.is_empty() {
+                // The API rejects empty text blocks.
+                blocks.push(json!({"type":"text","text":message.content}));
+            }
+            for call in message.tool_calls {
+                let input: Value = serde_json::from_str(&call.arguments).map_err(|_| {
+                    ProxyError::new(
+                        ErrorKind::InvalidRequest,
+                        "Function call arguments must be JSON",
+                    )
+                })?;
+                blocks.push(json!({"type":"tool_use","id":call.id,"name":call.name,"input":input}));
+            }
+            if blocks.is_empty() {
+                continue;
+            }
+            // All results for one assistant turn must arrive in a single user message.
+            if let Some((previous_role, previous_blocks)) = conversation.last_mut()
+                && *previous_role == role
+            {
+                previous_blocks.extend(blocks);
+                continue;
+            }
+            conversation.push((role, blocks));
+        }
+        if conversation.first().is_none_or(|(role, _)| *role != "user")
+            || conversation.last().is_some_and(|(role, _)| *role != "user")
+        {
+            return Err(ProxyError::new(
+                ErrorKind::InvalidRequest,
+                "Anthropic requires a conversation that starts with a user message and ends with a user message or function result",
+            ));
+        }
+        let messages = conversation
+            .into_iter()
+            .map(|(role, blocks)| {
+                let mut message = json!({"role":role});
+                message["content"] = Value::Array(blocks);
+                message
+            })
+            .collect();
+        let search_enabled = request
+            .tools
+            .iter()
+            .any(|tool| matches!(tool, Tool::WebSearch));
+        let tools: Vec<_> = request
+            .tools
+            .into_iter()
+            .map(|tool| match tool {
+                Tool::WebSearch => json!({"type":"web_search_20250305","name":"web_search"}),
+                Tool::Function(function) => {
+                    let mut tool = json!({"name":function.name});
+                    tool["input_schema"] = function.parameters;
+                    if let Some(description) = function.description {
+                        tool["description"] = Value::String(description);
+                    }
+                    if let Some(strict) = function.strict {
+                        tool["strict"] = Value::Bool(strict);
+                    }
+                    tool
+                }
+            })
+            .collect();
+        let output_limit = request.max_output_tokens;
+        let mut body = json!({"model":request.model, "stream":true,
+            "max_tokens":output_limit.unwrap_or(DEFAULT_MAX_TOKENS)});
+        if !system.is_empty() {
+            body["system"] = Value::String(system.join("\n\n"));
+        }
+        body["messages"] = Value::Array(messages);
+        if !request.stop.is_empty() {
+            body["stop_sequences"] =
+                Value::Array(request.stop.into_iter().map(Value::String).collect());
+        }
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools);
+        }
+        match request.tool_choice {
+            ToolChoice::Auto => {}
+            ToolChoice::None => body["tool_choice"] = json!({"type":"none"}),
+            ToolChoice::Required => body["tool_choice"] = json!({"type":"any"}),
+            ToolChoice::Function(name) => body["tool_choice"] = json!({"type":"tool","name":name}),
+        }
+        if cancellation.is_cancelled() {
+            return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled"));
+        }
+        let timer = self.metrics.time_stage(Stage::CredentialRead);
+        let loaded = tokio::select! {
+            _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
+            result = self.store.anthropic_api_key(provider_id) => result,
+        };
+        drop(timer);
+        let api_key = loaded?;
+        let mut response = send(
+            &self.client,
+            &self.messages_url,
+            &api_key,
+            &body,
+            &cancellation,
+        )
+        .await?;
+        let client = self.client.clone();
+        let messages_url = self.messages_url.clone();
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut turn = Turn::new(search_enabled);
+            let mut events = Vec::new();
+            loop {
+                let mut lines = FramedRead::new(
+                    StreamReader::new(response.bytes_stream().map_err(std::io::Error::other)),
+                    LinesCodec::new_with_max_length(MAX_FRAME_BYTES),
+                );
+                let mut data = String::new();
+                while !turn.stopped {
+                    let line = tokio::select! {
+                        _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
+                        line = lines.next() => match line {
+                            Some(Ok(line)) => Ok(line),
+                            Some(Err(LinesCodecError::MaxLineLengthExceeded)) => Err(ProxyError::new(ErrorKind::Upstream, "Anthropic stream event too large")),
+                            Some(Err(_)) => Err(ProxyError::new(ErrorKind::Upstream, "Anthropic stream failed")),
+                            None => Err(ProxyError::new(ErrorKind::Upstream, "Anthropic stream ended before the message stopped")),
+                        },
+                    }?;
+                    if let Some(value) = line.strip_prefix("data:") {
+                        if data.len() + value.len() >= MAX_FRAME_BYTES {
+                            Err(ProxyError::new(ErrorKind::Upstream, "Anthropic stream event too large"))?;
+                        }
+                        if !data.is_empty() { data.push('\n'); }
+                        data.push_str(value.strip_prefix(' ').unwrap_or(value));
+                    } else if line.is_empty() && !data.is_empty() {
+                        let event = serde_json::from_str(&data)
+                            .map_err(|_| ProxyError::new(ErrorKind::Upstream, "Malformed Anthropic stream event"))?;
+                        data.clear();
+                        turn.apply(event, &mut events)?;
+                        for event in events.drain(..) { yield event; }
+                    }
+                }
+                let stop_reason = turn.stop_reason.take();
+                let remaining = output_limit.map(|limit| u64::from(limit).saturating_sub(turn.usage.output_tokens));
+                if stop_reason.as_deref() == Some("pause_turn") && remaining != Some(0) {
+                    // Resume contract: resend the request with the paused message appended unchanged.
+                    let paused = turn.pause()?;
+                    body["messages"].as_array_mut().expect("request messages are an array").push(paused);
+                    if let Some(remaining) = remaining { body["max_tokens"] = remaining.into(); }
+                    response = send(&client, &messages_url, &api_key, &body, &cancellation).await?;
+                    continue;
+                }
+                // The client protocols cannot carry a deferred search back, and replayed searches must be completed.
+                for id in turn.pending_searches.drain(..) {
+                    yield ProviderEvent::WebSearch { id, query: None, status: WebSearchStatus::Completed };
+                }
+                let finish = match stop_reason.as_deref() {
+                    Some("end_turn" | "stop_sequence") => FinishReason::Stop,
+                    Some("pause_turn" | "max_tokens" | "model_context_window_exceeded") => FinishReason::Length,
+                    Some("tool_use") => FinishReason::ToolCalls,
+                    Some("refusal") => Err(ProxyError::new(ErrorKind::Upstream, "Anthropic declined to complete the request"))?,
+                    _ => Err(ProxyError::new(ErrorKind::Upstream, "Unexpected Anthropic stop reason"))?,
+                };
+                yield ProviderEvent::Finished(finish);
+                break;
+            }
+        }))
+    }
+}
+
+async fn send(
+    client: &Client,
+    url: &str,
+    api_key: &str,
+    body: &Value,
+    cancellation: &CancellationToken,
+) -> Result<Response, ProxyError> {
+    let mut response = tokio::select! {
+        _ = cancellation.cancelled() => return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
+        response = client.post(url).header("x-api-key", api_key).header("anthropic-version", API_VERSION)
+            .json(body).send() => response.map_err(|_| ProxyError::new(ErrorKind::Upstream, "Anthropic request failed"))?,
+    };
+    match response.status() {
+        status if status.is_success() => return Ok(response),
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {}
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            return Err(ProxyError::new(
+                ErrorKind::UpstreamAuth,
+                "Anthropic rejected the API key",
+            ));
+        }
+        StatusCode::TOO_MANY_REQUESTS => {
+            return Err(ProxyError::new(
+                ErrorKind::QuotaExceeded,
+                "Anthropic rate limit reached",
+            ));
+        }
+        _ => {
+            return Err(ProxyError::new(
+                ErrorKind::Upstream,
+                "Anthropic request rejected",
+            ));
+        }
+    }
+    // Only an invalid request forwards the upstream explanation to the client.
+    let mut error = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if error.len() + chunk.len() > MAX_FRAME_BYTES {
+            break;
+        }
+        error.extend_from_slice(&chunk);
+    }
+    let message = serde_json::from_slice::<Value>(&error)
+        .ok()
+        .and_then(|error| error["error"]["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "Anthropic rejected the request".into());
+    Err(ProxyError::new(ErrorKind::InvalidRequest, message))
+}
+
+/// Converts one client turn, including its pause_turn resumes, into provider events.
+struct Turn {
+    // Server tools can pause the turn, which requires echoing every block of the paused message.
+    replay: bool,
+    blocks: Vec<Block>,
+    text_characters: usize,
+    tool_calls: usize,
+    pending_searches: Vec<String>,
+    message_usage: Value,
+    usage: Usage,
+    stop_reason: Option<String>,
+    stopped: bool,
+}
+
+struct Block {
+    kind: BlockKind,
+    input: String,
+    replay: Option<Value>,
+}
+
+enum BlockKind {
+    Text {
+        start: usize,
+        citations: Vec<(String, String)>,
+    },
+    ToolUse {
+        index: usize,
+        arguments: bool,
+    },
+    WebSearch {
+        id: String,
+    },
+    Other,
+}
+
+impl Turn {
+    fn new(replay: bool) -> Self {
+        Self {
+            replay,
+            blocks: Vec::new(),
+            text_characters: 0,
+            tool_calls: 0,
+            pending_searches: Vec::new(),
+            message_usage: Value::Null,
+            usage: Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+            },
+            stop_reason: None,
+            stopped: false,
+        }
+    }
+
+    fn apply(
+        &mut self,
+        mut event: Value,
+        events: &mut Vec<ProviderEvent>,
+    ) -> Result<(), ProxyError> {
+        let invalid = |message: &'static str| ProxyError::new(ErrorKind::Upstream, message);
+        match event["type"].as_str() {
+            Some("message_start") => {
+                self.message_usage = event["message"]["usage"].take();
+            }
+            Some("content_block_start") => {
+                if event["index"].as_u64() != u64::try_from(self.blocks.len()).ok() {
+                    return Err(invalid("Anthropic content block out of order"));
+                }
+                let block = event["content_block"].take();
+                let kind = match block["type"].as_str() {
+                    Some("text") => BlockKind::Text {
+                        start: self.text_characters,
+                        citations: Vec::new(),
+                    },
+                    Some("tool_use") => {
+                        let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str())
+                        else {
+                            return Err(invalid("Invalid Anthropic tool call"));
+                        };
+                        let index = self.tool_calls;
+                        self.tool_calls += 1;
+                        events.push(ProviderEvent::ToolCallDelta {
+                            index,
+                            id: Some(id.to_owned()),
+                            name: Some(name.to_owned()),
+                            arguments: String::new(),
+                        });
+                        BlockKind::ToolUse {
+                            index,
+                            arguments: false,
+                        }
+                    }
+                    Some("server_tool_use") if block["name"] == "web_search" => {
+                        let id = block["id"]
+                            .as_str()
+                            .ok_or_else(|| invalid("Invalid Anthropic web search"))?
+                            .to_owned();
+                        events.push(ProviderEvent::WebSearch {
+                            id: id.clone(),
+                            query: None,
+                            status: WebSearchStatus::InProgress,
+                        });
+                        self.pending_searches.push(id.clone());
+                        BlockKind::WebSearch { id }
+                    }
+                    // Failed searches carry an error object instead of results; the turn still continues.
+                    Some("web_search_tool_result") => {
+                        let id = block["tool_use_id"]
+                            .as_str()
+                            .ok_or_else(|| invalid("Invalid Anthropic web search result"))?
+                            .to_owned();
+                        self.pending_searches.retain(|pending| *pending != id);
+                        events.push(ProviderEvent::WebSearch {
+                            id,
+                            query: None,
+                            status: WebSearchStatus::Completed,
+                        });
+                        BlockKind::Other
+                    }
+                    _ => BlockKind::Other,
+                };
+                self.blocks.push(Block {
+                    kind,
+                    input: String::new(),
+                    replay: self.replay.then_some(block),
+                });
+            }
+            Some("content_block_delta") => {
+                let block = event["index"]
+                    .as_u64()
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| self.blocks.get_mut(index))
+                    .ok_or_else(|| invalid("Anthropic content delta without a block"))?;
+                let delta = &mut event["delta"];
+                match (delta["type"].as_str(), &mut block.kind) {
+                    (Some("text_delta"), BlockKind::Text { .. }) => {
+                        let Value::String(text) = delta["text"].take() else {
+                            return Err(invalid("Invalid Anthropic text delta"));
+                        };
+                        append(&mut block.replay, "text", &text);
+                        self.text_characters += text.chars().count();
+                        events.push(ProviderEvent::TextDelta(text));
+                    }
+                    (Some("input_json_delta"), kind) => {
+                        let Value::String(fragment) = delta["partial_json"].take() else {
+                            return Err(invalid("Invalid Anthropic tool input delta"));
+                        };
+                        if block.replay.is_some() || matches!(kind, BlockKind::WebSearch { .. }) {
+                            if block.input.len() + fragment.len() > MAX_FRAME_BYTES {
+                                return Err(invalid("Anthropic tool input too large"));
+                            }
+                            block.input.push_str(&fragment);
+                        }
+                        if let BlockKind::ToolUse { index, arguments } = kind
+                            && !fragment.is_empty()
+                        {
+                            *arguments = true;
+                            events.push(ProviderEvent::ToolCallDelta {
+                                index: *index,
+                                id: None,
+                                name: None,
+                                arguments: fragment,
+                            });
+                        }
+                    }
+                    (Some("citations_delta"), BlockKind::Text { citations, .. }) => {
+                        let citation = delta["citation"].take();
+                        if citation["type"] == "web_search_result_location" {
+                            let url = citation["url"]
+                                .as_str()
+                                .ok_or_else(|| invalid("Invalid Anthropic citation"))?;
+                            let title = citation["title"].as_str().unwrap_or_default();
+                            citations.push((url.to_owned(), title.to_owned()));
+                        }
+                        if let Some(replay) = &mut block.replay {
+                            match &mut replay["citations"] {
+                                Value::Array(list) => list.push(citation),
+                                other => *other = Value::Array(vec![citation]),
+                            }
+                        }
+                    }
+                    (Some("thinking_delta"), _) => {
+                        append(
+                            &mut block.replay,
+                            "thinking",
+                            delta["thinking"].as_str().unwrap_or_default(),
+                        );
+                    }
+                    (Some("signature_delta"), _) => {
+                        append(
+                            &mut block.replay,
+                            "signature",
+                            delta["signature"].as_str().unwrap_or_default(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Some("content_block_stop") => {
+                let block = event["index"]
+                    .as_u64()
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| self.blocks.get_mut(index))
+                    .ok_or_else(|| invalid("Anthropic content block stop without a block"))?;
+                let input = if block.input.is_empty() {
+                    None
+                } else {
+                    Some(
+                        serde_json::from_str::<Value>(&block.input)
+                            .map_err(|_| invalid("Invalid Anthropic tool input"))?,
+                    )
+                };
+                match &mut block.kind {
+                    // Anthropic cites a whole text block, so each citation spans that block's text.
+                    BlockKind::Text { start, citations } => {
+                        for (url, title) in citations.drain(..) {
+                            events.push(ProviderEvent::Citation {
+                                url,
+                                title,
+                                start_index: *start,
+                                end_index: self.text_characters,
+                            });
+                        }
+                    }
+                    BlockKind::ToolUse {
+                        index,
+                        arguments: false,
+                    } => events.push(ProviderEvent::ToolCallDelta {
+                        index: *index,
+                        id: None,
+                        name: None,
+                        arguments: "{}".into(),
+                    }),
+                    BlockKind::WebSearch { id } => events.push(ProviderEvent::WebSearch {
+                        id: id.clone(),
+                        query: input
+                            .as_ref()
+                            .and_then(|input| input["query"].as_str())
+                            .map(str::to_owned),
+                        status: WebSearchStatus::Searching,
+                    }),
+                    _ => {}
+                }
+                if let (Some(replay), Some(input)) = (&mut block.replay, input) {
+                    replay["input"] = input;
+                }
+            }
+            Some("message_delta") => {
+                if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                    self.stop_reason = Some(reason.to_owned());
+                }
+                // Counters are cumulative, and each supplied counter replaces only itself.
+                if let (Value::Object(current), Value::Object(usage)) =
+                    (&mut self.message_usage, event["usage"].take())
+                {
+                    current.extend(usage.into_iter().filter(|(_, value)| !value.is_null()));
+                }
+            }
+            Some("message_stop") => {
+                if let Some(message) = parse_usage(&self.message_usage.take())? {
+                    self.usage.input_tokens =
+                        self.usage.input_tokens.saturating_add(message.input_tokens);
+                    self.usage.output_tokens = self
+                        .usage
+                        .output_tokens
+                        .saturating_add(message.output_tokens);
+                    // The gateway keeps the latest usage, so tokens billed before a failed resume are recorded.
+                    events.push(ProviderEvent::Usage(Usage {
+                        input_tokens: self.usage.input_tokens,
+                        output_tokens: self.usage.output_tokens,
+                    }));
+                }
+                self.stopped = true;
+            }
+            Some("error") => {
+                let kind = event["error"]["type"].as_str().unwrap_or("error");
+                return Err(ProxyError::new(
+                    ErrorKind::Upstream,
+                    format!("Anthropic stream failed: {kind}"),
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Returns the paused assistant message to append for the resume request.
+    fn pause(&mut self) -> Result<Value, ProxyError> {
+        if !self.replay {
+            return Err(ProxyError::new(
+                ErrorKind::Upstream,
+                "Anthropic paused a turn without server tools",
+            ));
+        }
+        let content = self
+            .blocks
+            .drain(..)
+            .filter_map(|block| block.replay)
+            .collect();
+        self.stopped = false;
+        let mut message = json!({"role":"assistant"});
+        message["content"] = Value::Array(content);
+        Ok(message)
+    }
+}
+
+fn append(replay: &mut Option<Value>, field: &str, text: &str) {
+    let Some(replay) = replay else {
+        return;
+    };
+    match &mut replay[field] {
+        Value::String(value) => value.push_str(text),
+        other => *other = Value::String(text.to_owned()),
+    }
+}

@@ -70,7 +70,7 @@ const { chromium } = require("playwright");
 
     await page.locator('nav [data-view="providers"]').click();
     const providers = [];
-    for (const [kind, label] of [["codex", "Personal Codex"], ["claude", "Personal Claude"]]) {
+    for (const [kind, label] of [["codex", "Personal Codex"], ["claude", "Personal Claude"], ["anthropic", "Team Anthropic"]]) {
       await page.locator("#provider-kind").selectOption(kind);
       await page.locator("#provider-label").fill(label);
       const response = page.waitForResponse((response) => response.url() === `${apiUrl}/management/providers` && response.request().method() === "POST");
@@ -125,6 +125,21 @@ const { chromium } = require("playwright");
     await page.locator('#oauth-dialog button[data-close="oauth-dialog"]').last().click();
     assert.equal(await page.locator("#oauth-code").inputValue(), "");
     await page.unroute(`${apiUrl}/management/providers/*/logins**`);
+
+    const anthropic = page.locator(`.provider-card[data-provider-id="${providers[2].id}"]`);
+    assert.equal(await anthropic.locator('[data-action="login"]').count(), 0);
+    await anthropic.locator(".provider-state").getByText("API key required", { exact: true }).waitFor();
+    const apiKey = anthropic.locator('[name="api_key"]');
+    assert.equal(await apiKey.getAttribute("type"), "password");
+    await apiKey.fill("sk-ant-browser-test");
+    const keySaved = page.waitForResponse((response) => response.url().endsWith(`/providers/${providers[2].id}/api-key`) && response.request().method() === "PUT");
+    await anthropic.locator('[data-action="api-key"]').click();
+    assert.equal((await (await keySaved).json()).authenticated, true);
+    await anthropic.getByText("API key saved. It cannot be viewed again.").waitFor();
+    await anthropic.locator(".provider-state").getByText("API key saved", { exact: true }).waitFor();
+    assert.equal(await anthropic.locator('[data-action="api-key"]').textContent(), "Replace API key");
+    assert.equal(await apiKey.inputValue(), "");
+    assert.ok(!(await page.content()).includes("sk-ant-browser-test"));
 
     await page.locator('nav [data-view="routing"]').click();
     await page.locator("#routing-strategy").selectOption("priority");
@@ -250,7 +265,7 @@ const { chromium } = require("playwright");
     assert.equal(await page.locator("#issued-token").inputValue(), "");
     assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
     assert.deepEqual(errors, []);
-    console.log("Dashboard browser checks passed: cross-origin session, Unicode password, tokens, providers, OAuth fixtures, routing, mobile layout, and logout races.");
+    console.log("Dashboard browser checks passed: cross-origin session, Unicode password, tokens, providers, OAuth fixtures, API keys, routing, mobile layout, and logout races.");
   } finally {
     await browser.close();
   }

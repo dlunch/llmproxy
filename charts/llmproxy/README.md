@@ -37,7 +37,7 @@ Override `config` using `--set-file config=your-config.toml` or a values file. K
 
 Both Deployments use rolling updates and separate pod selectors. Required node affinity limits scheduling to `amd64` and `arm64`, matching the published images; 32-bit ARM nodes cannot run them. PostgreSQL stores management sessions, provider logins, credentials, and routes; row locks serialize credential updates across API replicas. No sticky sessions or persistent application volume are required. API configuration and `dashboard.origin` changes roll the API Deployment. `dashboard.apiUrl` changes roll only the dashboard, whose public JSON configuration is mounted at `/usr/share/nginx/html/config.json`. Both images run as UID/GID 1000 with writable temporary storage at `/tmp`; the dashboard root filesystem is read-only.
 
-The image includes the official Claude executable at `/usr/local/bin/claude` for amd64 and arm64, selected by `claude_executable`. Register Codex or Claude provider instances, complete their login, and set model routes through the management API. These changes apply without a rollout. Subscription credentials remain in PostgreSQL; request files use temporary storage.
+The image includes the official Claude executable at `/usr/local/bin/claude` for amd64 and arm64, selected by `claude_executable`. Register Codex, Claude, or Anthropic API provider instances, complete their login or save their API key, and set model routes through the management API. These changes apply without a rollout. Subscription credentials remain in PostgreSQL; request files use temporary storage.
 
 Use your existing external routing/TLS setup to publish the two Services; this chart does not install an Ingress controller or manage certificates:
 

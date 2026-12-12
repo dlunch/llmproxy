@@ -86,9 +86,9 @@
         </section>
 
         <section id="view-providers" class="view" aria-labelledby="providers-title" hidden>
-          <div class="page-heading"><div><p class="eyebrow">PROVIDERS</p><h1 id="providers-title">Providers</h1><p class="muted">Connect subscription accounts and manage your model providers.</p></div></div>
-          <article class="panel"><form id="provider-form" class="inline-form"><div><label for="provider-kind">Type</label><select id="provider-kind" name="kind"><option value="codex">Codex</option><option value="claude">Claude</option></select></div><div class="grow"><label for="provider-label">Provider name</label><input id="provider-label" name="label" maxlength="256" required placeholder="e.g. Personal Claude account"></div><button type="submit" class="primary">Add provider</button></form><p id="provider-message" class="form-message" role="status" hidden></p></article>
-          <p class="section-note">“Credentials saved” means sign-in details are stored. It does not confirm an active subscription or available quota.</p>
+          <div class="page-heading"><div><p class="eyebrow">PROVIDERS</p><h1 id="providers-title">Providers</h1><p class="muted">Connect subscription accounts or API keys and manage your model providers.</p></div></div>
+          <article class="panel"><form id="provider-form" class="inline-form"><div><label for="provider-kind">Type</label><select id="provider-kind" name="kind"><option value="codex">Codex</option><option value="claude">Claude</option><option value="anthropic">Anthropic API key</option></select></div><div class="grow"><label for="provider-label">Provider name</label><input id="provider-label" name="label" maxlength="256" required placeholder="e.g. Personal Claude account"></div><button type="submit" class="primary">Add provider</button></form><p id="provider-message" class="form-message" role="status" hidden></p></article>
+          <p class="section-note">“Credentials saved” and “API key saved” mean the details are stored. They do not confirm an active subscription, a valid key, or available quota.</p>
           <div id="provider-list" class="provider-grid"></div>
         </section>
 

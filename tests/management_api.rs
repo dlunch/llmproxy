@@ -1025,3 +1025,106 @@ async fn provider_configuration_atomic_routing_and_per_token_history() {
     }
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to disposable PostgreSQL"]
+async fn anthropic_api_keys_are_write_only_and_kind_specific() {
+    let fixture = Fixture::new().await;
+    fixture
+        .signup("keys@example.com", &fixture.code().await)
+        .await;
+    fixture
+        .signup("foreign-keys@example.com", &fixture.code().await)
+        .await;
+    let cookie = fixture.login("keys@example.com").await;
+    let foreign_cookie = fixture.login("foreign-keys@example.com").await;
+    let mut ids = Vec::new();
+    for kind in ["anthropic", "codex"] {
+        let (status, _, provider) = fixture
+            .request(
+                Method::POST,
+                "/management/providers",
+                Some(&cookie),
+                json!({"kind":kind,"label":kind}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{provider}");
+        assert_eq!(provider["authenticated"], false);
+        ids.push(provider["id"].as_str().unwrap().to_owned());
+    }
+    let key_path = format!("/management/providers/{}/api-key", ids[0]);
+    for key in [" sk-ant-first\n", "sk-ant-second"] {
+        let (status, _, provider) = fixture
+            .request(
+                Method::PUT,
+                &key_path,
+                Some(&cookie),
+                json!({"api_key":key}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{provider}");
+        assert_eq!(
+            provider,
+            json!({"id":ids[0],"kind":"anthropic","label":"anthropic","enabled":true,"authenticated":true})
+        );
+        let stored: String =
+            sqlx::query_scalar("SELECT api_key FROM anthropic_credentials WHERE provider_id=$1")
+                .bind(&ids[0])
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, key.trim());
+    }
+    let (_, _, providers) = fixture
+        .request(
+            Method::GET,
+            "/management/providers",
+            Some(&cookie),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(providers[0]["authenticated"], true);
+    assert!(!providers.to_string().contains("sk-ant"));
+    for (method, path, cookie, body, status, message) in [
+        (
+            Method::PUT,
+            key_path.clone(),
+            &cookie,
+            json!({"api_key":"has space"}),
+            StatusCode::BAD_REQUEST,
+            "API key must contain 1 to 1024 printable ASCII characters",
+        ),
+        (
+            Method::PUT,
+            format!("/management/providers/{}/api-key", ids[1]),
+            &cookie,
+            json!({"api_key":"sk-ant-wrong-kind"}),
+            StatusCode::BAD_REQUEST,
+            "Only Anthropic API providers accept an API key",
+        ),
+        (
+            Method::PUT,
+            key_path.clone(),
+            &foreign_cookie,
+            json!({"api_key":"sk-ant-foreign"}),
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+        ),
+        (
+            Method::POST,
+            format!("/management/providers/{}/logins", ids[0]),
+            &cookie,
+            Value::Null,
+            StatusCode::BAD_REQUEST,
+            "Anthropic API providers use an API key instead of a login",
+        ),
+    ] {
+        let (actual, _, body) = fixture.request(method, &path, Some(cookie), body).await;
+        assert_eq!(
+            (actual, body["error"]["message"].as_str()),
+            (status, Some(message)),
+            "{path}"
+        );
+    }
+    fixture.cleanup().await;
+}
