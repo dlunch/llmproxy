@@ -183,7 +183,7 @@ async fn fixture() -> Fixture {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO anthropic_credentials(provider_id,api_key) VALUES ('anthropic-main','sk-fixture')")
+    sqlx::query("INSERT INTO provider_credentials(provider_id,access_token) VALUES ('anthropic-main','sk-fixture')")
         .execute(&pool)
         .await
         .unwrap();

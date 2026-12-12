@@ -8,24 +8,25 @@ A Rust subscription-backed LLM proxy with separate API, gateway, and provider mo
 - Claude through the official [Claude Code](https://code.claude.com/docs/en/overview) executable using `claude -p`.
 - The Anthropic Messages API directly over HTTP with a stored API key.
 - Client-defined function calls/results and native web search where the provider supports them.
-- Accounts with multiple API tokens and IP CIDRs; PostgreSQL request metadata and token usage belong to the account.
-- Email/password management sessions, signup codes, provider login, routing configuration, and per-token metrics.
+- Accounts support multiple API tokens. PostgreSQL records request metadata and token usage per account.
+- Email/password management login, signup codes, provider login, routing configuration, and per-token metrics.
 - An English static dashboard served by a separate Nginx image, calling the API directly from the browser.
 - JSON request/response and operational logs on stdout; Prometheus at `/metrics` and liveness at `/health`.
 
 ## Run
 
-Install Rust and use a PostgreSQL 17 or later database:
+Install Rust and use PostgreSQL 17 or later. Generate a dedicated management signing key once with `openssl rand -hex 32` and save the result in your secret manager. Set `MANAGEMENT_JWT_SECRET` to the same value on every API replica and keep it across restarts. The example reads it from a mounted secret file. The API requires at least 32 bytes. Keep the key out of TOML and source control.
 
 ```sh
 export DATABASE_URL='postgres://user:password@127.0.0.1:5432/llmproxy'
+export MANAGEMENT_JWT_SECRET="$(cat /run/secrets/management-jwt)"
 cp config.example.toml config.toml
 cargo run --locked
 ```
 
 Set `claude_executable` to the absolute path of the Claude binary. `LLMPROXY_CONFIG` selects a configuration file; the default is `config.toml`. TOML contains host settings; accounts, provider instances, and model routes are managed through the API and stored in PostgreSQL. Database migrations run on startup. OAuth setup and maintenance do not submit inference requests.
 
-The server defaults to `127.0.0.1:8080`. Operational endpoints share the listener. For remote access, place it behind your normal TLS/network boundary. CIDR authentication always uses the TCP peer, never `X-Forwarded-For` or `X-Real-IP`; behind a reverse proxy the peer is the proxy, so use API tokens rather than allowlisting a shared proxy address.
+The server defaults to `127.0.0.1:8080`. Operational endpoints share the listener. For remote access, place it behind your normal TLS/network boundary.
 
 ## Container and Kubernetes
 
@@ -35,7 +36,7 @@ The API image runs as UID/GID 1000 and bundles the unmodified official Claude Co
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
-  --env DATABASE_URL \
+  --env DATABASE_URL --env MANAGEMENT_JWT_SECRET \
   --mount type=bind,src="$PWD/config.toml",dst=/etc/llmproxy/config.toml,readonly \
   ghcr.io/dlunch/llmproxy:latest
 ```
@@ -50,11 +51,12 @@ docker run --rm --read-only --tmpfs /tmp \
 
 Open `http://127.0.0.1:8081`. Its default `config.json` points directly to the API at `http://127.0.0.1:8080`. The dashboard supports signup/login, account settings, provider login or API keys and configuration, routing, and API tokens with usage statistics. Token secrets are shown once and are not saved in browser storage. To change the API address outside Helm, mount a `config.json` containing `{"apiUrl":"https://api.example.com"}` at `/usr/share/nginx/html/config.json`.
 
-For Kubernetes, create a database connection Secret using your usual Secret management process and choose two public origins under the same site. Set their actual addresses when installing the [Helm chart](charts/llmproxy/README.md); the following domains are examples:
+For Kubernetes, provision the database connection and signing key in existing Secrets in the release namespace. The default entries are `DATABASE_URL` and `MANAGEMENT_JWT_SECRET`. Choose two public origins under the same site. Set their actual addresses when installing the [Helm chart](charts/llmproxy/README.md); the following domains are examples:
 
 ```sh
 helm upgrade --install llmproxy ./charts/llmproxy \
   --set database.existingSecret=llmproxy-database \
+  --set managementJwt.existingSecret=llmproxy-management \
   --set dashboard.apiUrl=https://api.example.com \
   --set dashboard.origin=https://dashboard.example.com \
   --set image.tag='sha-<full-commit>' \
@@ -65,7 +67,7 @@ The chart creates separate API and dashboard Deployments and ClusterIP Services,
 
 ## Accounts and management API
 
-Before upgrading an existing deployment, remove all `[[providers]]` entries and set the host's `claude_executable`; the old configuration is rejected. The schema update retains credentials and request history, inferring provider kind only when exactly one credential table identifies it. Providers with an unresolved kind stay inactive until an operator assigns it. Existing accounts need a normalized unique email and Argon2 PHC password hash before management login; existing inference tokens continue to work.
+Before upgrading an existing deployment, remove all `[[providers]]` entries and set the host's `claude_executable`; the old configuration is rejected. Stop older API replicas before upgrading. The migration consolidates credentials into one row per provider in `provider_credentials` and preserves request history. Resolve conflicting credentials for the same provider ID or credentials that disagree with the assigned kind before upgrading. Providers with an unresolved kind stay inactive until an operator assigns it. Existing accounts need a normalized unique email and Argon2 PHC password hash before management login; existing inference tokens continue to work.
 
 
 Issue a single-use signup code against the initialized database:
@@ -88,14 +90,18 @@ curl http://127.0.0.1:8080/management/sessions \
 curl http://127.0.0.1:8080/management/account -b session.cookies
 ```
 
-Login sets a 24-hour HttpOnly, SameSite=Strict cookie scoped to `/management`; it does not issue an inference token. `cookie_secure` defaults to `true` and requires HTTPS. The example configuration disables it for local HTTP development. All management mutations, including signup and login, require `X-LLMProxy-Management: 1`. Management CORS allows credentials from only the configured `dashboard_origin`; inference endpoints do not enable CORS. Use HTTPS sibling domains so the session cookie remains same-site. Inference bearer tokens and IP CIDRs do not authenticate management endpoints.
+Login returns the account under `account` and sets a signed JWT in the HttpOnly, SameSite=Strict `llmproxy_session` cookie scoped to `/management`. The JWT has no expiry. Browser retention is the only time limit. The cookie persists across restarts for up to [400 days](https://developer.chrome.com/blog/cookie-max-age-expires) from login (`Max-Age=34560000`). Browsers can remove it sooner. Requests do not renew it.
 
-Authenticated endpoints are scoped to the signed-in account. Prefix each path below with `/management` and send the session cookie:
+Logout clears the cookie and signs the account out **on every device** by advancing its login generation. Disabling the account blocks access while it is disabled. A copied JWT can outlive the browser cookie. Rotating the signing key and restarting all replicas signs **every account** out. Upgrading from database sessions also requires a new login. Inference API tokens are independent.
+
+`cookie_secure` defaults to `true` and requires HTTPS. The example configuration disables it for local HTTP development. All management mutations, including signup and login, require `X-LLMProxy-Management: 1`. Management CORS allows credentials from only the configured `dashboard_origin`; inference endpoints do not enable CORS. Use HTTPS sibling domains so the management cookie remains same-site. Inference bearer tokens do not authenticate management endpoints.
+
+Authenticated endpoints are scoped to the signed-in account. Prefix each path below with `/management` and send the management cookie:
 
 | Method and path | Request or result |
 | --- | --- |
 | `GET /account`, `PATCH /account` | Read account; update `{"label":"Personal"}` |
-| `DELETE /session` | Revoke the current management session and clear its cookie |
+| `DELETE /session` | Sign this account out everywhere and clear the cookie |
 | `GET /api-tokens`, `POST /api-tokens` | List tokens; create with `{"label":"Laptop"}` |
 | `DELETE /api-tokens/{id}` | Revoke an inference token |
 | `GET /api-tokens/{id}/metrics` | Request outcomes, usage, and execution latency for that token |
@@ -106,7 +112,7 @@ Authenticated endpoints are scoped to the signed-in account. Prefix each path be
 
 API-token creation returns the plaintext `token` once. Store it securely; subsequent reads return only metadata. Multiple tokens can belong to one account, and revocation preserves request history and metrics. Token metrics sum reported usage, expose `missing_usage_requests`, and include cancelled or failed requests with usage. `mean_execution_latency_ms` averages the persisted request interval; it excludes client authentication and routing, unlike the end-to-end Prometheus request histogram.
 
-For inference, send `Authorization: Bearer <token>`. Without an Authorization header, a matching operator-provisioned CIDR authenticates the request. Among overlapping enabled accounts, the longest prefix wins; identical CIDRs cannot belong to multiple accounts. IPv4-mapped IPv6 peers are normalized. A supplied malformed, invalid, or revoked bearer token fails authentication even on an allowed IP. Disabled accounts cannot authenticate by either method or use management sessions.
+For inference, send `Authorization: Bearer <token>` with every request. Missing, malformed, invalid, or revoked tokens return HTTP 401. Disabled accounts cannot use inference or management endpoints.
 
 ## Provider setup
 
@@ -180,7 +186,7 @@ curl http://127.0.0.1:8080/v1/responses \
   -d '{"model":"claude","input":"Find recent Rust news","tools":[{"type":"web_search"}]}'
 ```
 
-Set `LLMPROXY_API_TOKEN` to an issued inference token. Omit Authorization only from a configured account network. Chat Completions requests use `web_search_options: {}` for native search. Responses accepts `web_search` and `web_search_preview`. Repeated search tools enable one search tool with default settings. The proxy ignores location, context, and domain filters.
+Set `LLMPROXY_API_TOKEN` to an issued inference token. Chat Completions requests use `web_search_options: {}` for native search. Responses accepts `web_search` and `web_search_preview`. Repeated search tools enable one search tool with default settings. The proxy ignores location, context, and domain filters.
 
 All four inference routes accept JSON bodies up to **32 MiB**, including base64 data. To interleave images and text, send a user message with a `content` array. Each image URL must be HTTPS or an inline `data:image/png;base64,...` URL with the image's media type. File IDs are unsupported.
 
@@ -203,7 +209,7 @@ The configured policy matches model aliases exactly and excludes exhausted fresh
 
 ## Records, logs, and metrics
 
-Requests record account ID, authentication source, model/provider selection, timestamps, outcome, and nullable input/output token counts. There is no separate audit ledger. PostgreSQL does **not** store prompts, responses, function definitions, or tool results. Usage missing from a provider stays null, including interrupted work.
+New requests record account ID, API-token ID, model/provider selection, timestamps, outcome, and nullable input/output token counts. There is no separate audit ledger. PostgreSQL does **not** store prompts, responses, function definitions, or tool results. Usage missing from a provider stays null, including interrupted work.
 
 ```sql
 SELECT account_id, count(*) AS requests,
@@ -233,7 +239,7 @@ Stdout uses tracing's JSON format. Inference logs correlate JSON bodies by `requ
 
 Log output runs on a dedicated worker with a bounded 256-record queue and a standard output buffer flushed between batches. Formatting still runs on the caller; a full queue applies backpressure instead of dropping records. Graceful shutdown drains queued output and reports sink failures. The queue bounds record count rather than bytes, and a stalled stdout sink can delay requests or shutdown.
 
-Prometheus exposes inference outcome counters, active requests, latency, provider errors, and observed token counters with provider ID, API-token ID, and authentication-source labels. CIDR requests have an empty token ID. `llmproxy_rejected_requests_total` separately counts authenticated requests rejected before durable admission, such as unavailable routes or exhausted quota; these are absent from request-history metrics. Authentication failures are excluded. Labels never contain token secrets, account IDs, or arbitrary model input.
+Prometheus exposes inference outcome counters, active requests, latency, provider errors, and observed token counters with provider ID and API-token ID labels. `llmproxy_rejected_requests_total` separately counts authenticated requests rejected before durable admission, such as unavailable routes or exhausted quota; these are absent from request-history metrics. Authentication failures are excluded. Labels never contain token secrets, account IDs, or arbitrary model input.
 
 `llmproxy_stage_duration_seconds` measures `authentication`, `routing`, `credential_read`, `credential_lock`, `credential_refresh`, `provider_setup`, and `first_text`; background work uses separate `maintenance_credential_lock` and `maintenance_credential_refresh` stages. Stage labels are fixed and buckets include millisecond-scale durations.
 
@@ -246,6 +252,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
 helm lint charts/llmproxy --set database.existingSecret=llmproxy-database \
+  --set managementJwt.existingSecret=llmproxy-management \
   --set dashboard.apiUrl=https://api.example.com \
   --set dashboard.origin=https://dashboard.example.com
 python3 tests/helm_chart.py

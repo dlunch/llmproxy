@@ -68,12 +68,12 @@ async fn device_login_exchanges_code_and_refreshes_rotated_credentials() {
     else {
         panic!("login not complete")
     };
-    assert_eq!(credentials.account_id, "workspace-1");
-    assert_eq!(credentials.access_token, "access-1");
+    assert_eq!(credentials.account_id.as_deref(), Some("workspace-1"));
+    assert_eq!(credentials.access_token.as_deref(), Some("access-1"));
     let refreshed = auth.refresh(&credentials).await.unwrap();
-    assert_eq!(refreshed.access_token, "access-2");
-    assert_eq!(refreshed.refresh_token, "refresh-2");
-    assert_eq!(refreshed.account_id, "workspace-1");
+    assert_eq!(refreshed.access_token.as_deref(), Some("access-2"));
+    assert_eq!(refreshed.refresh_token.as_deref(), Some("refresh-2"));
+    assert_eq!(refreshed.account_id.as_deref(), Some("workspace-1"));
     server.abort();
 }
 
@@ -81,7 +81,8 @@ use futures_util::StreamExt;
 use llmproxy::{
     core::{
         ContentPart, ErrorKind, FinishReason, FunctionDefinition, ImageRequest, InferenceRequest,
-        Message, Provider, ProviderEvent, Role, Tool, ToolCall, ToolChoice, WebSearchStatus,
+        Message, Provider, ProviderEvent, ProviderKind, Role, Tool, ToolCall, ToolChoice,
+        WebSearchStatus,
     },
     providers::codex::CodexProvider,
     store::PgStore,
@@ -321,14 +322,20 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
         assert!(stream.next().await.is_none());
     }
     assert_eq!(refreshes.load(Ordering::SeqCst), 1);
-    let credentials = store.codex_credentials(&provider_id).await.unwrap();
-    assert_eq!(credentials.refresh_token, "rotated");
+    let credentials = store
+        .credentials(&provider_id, ProviderKind::Codex)
+        .await
+        .unwrap();
+    assert_eq!(credentials.refresh_token.as_deref(), Some("rotated"));
     let before_fresh = metrics.render().unwrap();
     let lock_count = before_fresh.lines().find(|line| {
         line.starts_with("llmproxy_stage_duration_seconds_count{stage=\"credential_lock\"}")
     });
     // Fresh inference must not wait for another replica's credential row lock.
-    let (held, _) = store.lock_codex_credentials(&provider_id).await.unwrap();
+    let (held, _) = store
+        .lock_credentials(&provider_id, ProviderKind::Codex)
+        .await
+        .unwrap();
     let mut unlocked = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         second_provider.infer(&provider_id, request("ok"), CancellationToken::new()),
@@ -351,7 +358,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
     assert_eq!(refreshes.load(Ordering::SeqCst), 1);
     assert!(
         store
-            .try_lock_codex_credentials("missing-provider")
+            .try_lock_credentials("missing-provider", ProviderKind::Codex)
             .await
             .unwrap()
             .is_none()
@@ -371,7 +378,10 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
         .execute(&pool)
         .await
         .unwrap();
-    let (locked, _) = store.lock_codex_credentials(&provider_id).await.unwrap();
+    let (locked, _) = store
+        .lock_credentials(&provider_id, ProviderKind::Codex)
+        .await
+        .unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(1),
         second_provider.refresh_credentials(&provider_id),
@@ -403,15 +413,21 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
         .unwrap_err();
     assert!(matches!(error.kind, ErrorKind::UpstreamAuth));
     assert!(!error.message.contains("SECRET"));
-    let unchanged = store.codex_credentials(&provider_id).await.unwrap();
-    assert_eq!(unchanged.refresh_token, "refresh-1");
+    let unchanged = store
+        .credentials(&provider_id, ProviderKind::Codex)
+        .await
+        .unwrap();
+    assert_eq!(unchanged.refresh_token.as_deref(), Some("refresh-1"));
     assert!(unchanged.updated_at < chrono::Utc::now() - chrono::Duration::hours(1));
     reject_refresh.store(false, Ordering::SeqCst);
     omit_expiry.store(true, Ordering::SeqCst);
     provider.refresh_credentials(&provider_id).await.unwrap();
     assert_eq!(refreshes.load(Ordering::SeqCst), 5);
-    let refreshed = store.codex_credentials(&provider_id).await.unwrap();
-    assert_eq!(refreshed.refresh_token, "rotated");
+    let refreshed = store
+        .credentials(&provider_id, ProviderKind::Codex)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.refresh_token.as_deref(), Some("rotated"));
     assert!(refreshed.expires_at.is_none());
     assert!(refreshed.updated_at > unchanged.updated_at);
     provider.refresh_credentials(&provider_id).await.unwrap();

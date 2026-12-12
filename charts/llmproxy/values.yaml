@@ -10,6 +10,11 @@ database:
   existingSecret: ""
   key: DATABASE_URL
 
+# All API replicas must use the same persistent signing key.
+managementJwt:
+  existingSecret: ""
+  key: MANAGEMENT_JWT_SECRET
+
 # Keep grace longer than the request timeout plus 30 seconds for an OAuth refresh.
 terminationGracePeriodSeconds: 180
 resources: {}

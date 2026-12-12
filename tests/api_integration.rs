@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use axum::{
     Router,
     body::Body,
-    extract::ConnectInfo,
     http::{Request, StatusCode},
 };
 use http_body_util::BodyExt;
@@ -350,9 +349,13 @@ async fn latency_metrics_include_database_waits_and_first_nonempty_text() {
     assert_eq!(fixture.post("/v1/responses", json!({"model":"test","input":"call tool","tools":[{"type":"function","name":"weather","parameters":{"type":"object"}}],"tool_choice":"required"})).await.0, StatusCode::OK);
     assert_eq!(
         fixture
-            .post_from(None, Some("Bearer invalid"), None)
+            .post_response(
+                "/v1/responses",
+                json!({"model":"test","input":"hi"}),
+                Some("Bearer invalid")
+            )
             .await
-            .0,
+            .status(),
         StatusCode::UNAUTHORIZED
     );
     let metrics = fixture.metrics.render().unwrap();
@@ -598,24 +601,30 @@ impl Fixture {
         }
     }
 
-    async fn post_response(&self, endpoint: &str, body: Value) -> axum::response::Response {
+    async fn post_response(
+        &self,
+        endpoint: &str,
+        body: Value,
+        authorization: Option<&str>,
+    ) -> axum::response::Response {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(endpoint)
+            .header("content-type", "application/json");
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
         self.app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(endpoint)
-                    .header("authorization", format!("Bearer {}", self.token))
-                    .header("content-type", "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
             .await
             .unwrap()
     }
 
     async fn post(&self, endpoint: &str, body: Value) -> (StatusCode, String) {
-        let response = self.post_response(endpoint, body).await;
+        let response = self
+            .post_response(endpoint, body, Some(&format!("Bearer {}", self.token)))
+            .await;
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8(body.to_vec()).unwrap())
@@ -628,47 +637,6 @@ impl Fixture {
             .await
             .unwrap();
         self.admin_pool.close().await;
-    }
-
-    async fn post_from(
-        &self,
-        peer: Option<&str>,
-        authorization: Option<&str>,
-        forwarded: Option<&str>,
-    ) -> (StatusCode, String) {
-        let mut request = Request::builder()
-            .method("POST")
-            .uri("/v1/responses")
-            .header("content-type", "application/json");
-        if let Some(authorization) = authorization {
-            request = request.header("authorization", authorization);
-        }
-        if let Some(forwarded) = forwarded {
-            request = request
-                .header("x-forwarded-for", forwarded)
-                .header("x-real-ip", forwarded);
-        }
-        let mut request = request
-            .body(Body::from(json!({"model":"test","input":"hi"}).to_string()))
-            .unwrap();
-        if let Some(peer) = peer {
-            request
-                .extensions_mut()
-                .insert(ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()));
-        }
-        let response = self.app.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let body = String::from_utf8(
-            response
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
-        (status, body)
     }
 }
 
@@ -995,6 +963,27 @@ async fn unsupported_options_are_ignored_and_supported_options_still_apply() {
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn invalid_requests_and_revoked_tokens_do_not_reach_providers() {
     let mut fixture = Fixture::new().await;
+    for endpoint in [
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/images/generations",
+        "/v1/images/edits",
+    ] {
+        assert_eq!(
+            fixture
+                .post_response(endpoint, json!({}), None)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        fixture
+            .post_response("/v1/responses", json!({}), Some("Basic ignored"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
     for request in [
         json!({"model":"test","messages":[{"role":"tool","content":"hi"}]}),
         json!({"model":"test","messages":[{"role":"user","content":"hi"}],"temperature":3}),
@@ -1217,7 +1206,7 @@ async fn native_web_search_returns_citations_and_responses_search_events() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-async fn account_credentials_share_usage_and_ip_auth_uses_only_the_tcp_peer() {
+async fn api_tokens_share_account_usage() {
     let fixture = Fixture::new().await;
     let second_token = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO api_tokens(id,account_id,label,token_hash) VALUES($1,$2,'second',$3)")
@@ -1227,50 +1216,19 @@ async fn account_credentials_share_usage_and_ip_auth_uses_only_the_tcp_peer() {
         .execute(&fixture.pool)
         .await
         .unwrap();
-    let range_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO account_ip_ranges(id,account_id,network) VALUES($1,$2,'10.20.0.0/16')",
-    )
-    .bind(range_id)
-    .bind(fixture.account_id)
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        fixture
-            .post_from(None, Some(&format!("Bearer {}", fixture.token)), None)
-            .await
-            .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        fixture
-            .post_from(None, Some(&format!("Bearer {second_token}")), None)
-            .await
-            .0,
-        StatusCode::OK
-    );
-    let (status, body) = fixture
-        .post_from(Some("[::ffff:10.20.2.3]:1234"), None, None)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    for token in [&fixture.token, &second_token] {
+        let response = fixture
+            .post_response(
+                "/v1/responses",
+                json!({"model":"test","input":"hi"}),
+                Some(&format!("Bearer {token}")),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
     let totals: (i64,i64,i64) = sqlx::query_as("SELECT count(*),sum(input_tokens)::bigint,sum(output_tokens)::bigint FROM requests WHERE account_id=$1")
         .bind(fixture.account_id).fetch_one(&fixture.pool).await.unwrap();
-    assert_eq!(totals, (3, 15, 6));
-    let ip_row: (Option<Uuid>,String) = sqlx::query_as("SELECT api_token_id,host(client_ip) FROM requests WHERE account_id=$1 AND api_token_id IS NULL")
-        .bind(fixture.account_id).fetch_one(&fixture.pool).await.unwrap();
-    assert_eq!(ip_row, (None, "10.20.2.3".into()));
-    for (peer, authorization, forwarded) in [
-        (Some("192.0.2.1:1234"), None, Some("10.20.2.3")),
-        (None, None, Some("10.20.2.3")),
-        (Some("10.20.2.3:1234"), Some("Bearer invalid"), None),
-        (Some("10.20.2.3:1234"), Some("Basic ignored"), None),
-    ] {
-        assert_eq!(
-            fixture.post_from(peer, authorization, forwarded).await.0,
-            StatusCode::UNAUTHORIZED
-        );
-    }
+    assert_eq!(totals, (2, 10, 4));
     sqlx::query("UPDATE accounts SET enabled=false WHERE id=$1")
         .bind(fixture.account_id)
         .execute(&fixture.pool)
@@ -1278,19 +1236,12 @@ async fn account_credentials_share_usage_and_ip_auth_uses_only_the_tcp_peer() {
         .unwrap();
     assert_eq!(
         fixture
-            .post_from(Some("10.20.2.3:1234"), None, None)
+            .post("/v1/responses", json!({"model":"test","input":"hi"}))
             .await
             .0,
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(
-        fixture
-            .post_from(None, Some(&format!("Bearer {}", fixture.token)), None)
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(fixture.observed.lock().unwrap().len(), 3);
+    assert_eq!(fixture.observed.lock().unwrap().len(), 2);
     fixture.cleanup().await;
 }
 
@@ -1345,7 +1296,7 @@ async fn json_logs_include_correlated_bodies_and_never_authentication_headers() 
         assert_eq!(status,StatusCode::OK,"{response_sse}");
         assert_eq!(fixture.post("/v1/responses",json!({"model":"test","input":"setup error","stream":true})).await.0,StatusCode::BAD_REQUEST);
         assert_eq!(fixture.post("/v1/chat/completions",json!({"model":"test","messages":[{"role":"user","content":"fail"}]})).await.0,StatusCode::BAD_GATEWAY);
-        assert_eq!(fixture.post_from(None,Some("Bearer secret-invalid-token"),None).await.0,StatusCode::UNAUTHORIZED);
+        assert_eq!(fixture.post_response("/v1/responses",json!({"model":"test","input":"hi"}),Some("Bearer secret-invalid-token")).await.status(),StatusCode::UNAUTHORIZED);
         (collected,chat_sse,response_sse)
     }.await;
     for (endpoint, request) in [
@@ -1360,7 +1311,14 @@ async fn json_logs_include_correlated_bodies_and_never_authentication_headers() 
     ] {
         let (status, body) = fixture.post(endpoint, request.clone()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let mut partial = fixture.post_response(endpoint, request).await.into_body();
+        let mut partial = fixture
+            .post_response(
+                endpoint,
+                request,
+                Some(&format!("Bearer {}", fixture.token)),
+            )
+            .await
+            .into_body();
         while let Some(frame) = partial.frame().await {
             let data = frame.unwrap().into_data().unwrap();
             if std::str::from_utf8(&data).unwrap().contains("hello ") {

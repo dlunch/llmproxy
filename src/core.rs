@@ -4,17 +4,10 @@ use async_trait::async_trait;
 use futures_util::Stream;
 use tokio_util::sync::CancellationToken;
 
+#[derive(sqlx::FromRow)]
 pub struct Principal {
     pub account_id: uuid::Uuid,
-    pub credential: Credential,
-}
-
-pub enum Credential {
-    ApiToken(uuid::Uuid),
-    AllowedIp {
-        range_id: uuid::Uuid,
-        address: std::net::IpAddr,
-    },
+    pub token_id: uuid::Uuid,
 }
 
 pub struct AccountUsage {

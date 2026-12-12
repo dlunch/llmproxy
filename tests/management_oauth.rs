@@ -1,3 +1,5 @@
+mod common;
+
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -13,7 +15,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::BodyExt;
 use llmproxy::{
-    management::{ManagementState, oauth::OAuthManager, router},
+    management::{ManagementJwt, ManagementState, oauth::OAuthManager, router},
     providers::{claude::ClaudeAuth, codex::CodexAuth},
     store::PgStore,
 };
@@ -24,8 +26,8 @@ use tokio::sync::{Notify, Semaphore};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const OWNER_SESSION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const FOREIGN_SESSION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const OWNER: Uuid = Uuid::from_u128(1);
+const FOREIGN: Uuid = Uuid::from_u128(2);
 
 struct Upstream {
     polls: AtomicUsize,
@@ -91,13 +93,9 @@ impl Fixture {
             .unwrap();
         let store = PgStore::new(pool.clone());
         store.migrate().await.unwrap();
-        let owner = Uuid::new_v4();
-        let foreign = Uuid::new_v4();
-        for (id, token) in [(owner, OWNER_SESSION), (foreign, FOREIGN_SESSION)] {
+        for id in [OWNER, FOREIGN] {
             sqlx::query("INSERT INTO accounts(id,label,email,password_hash) VALUES($1,'OAuth fixture',$2,'unused-password-hash')")
                 .bind(id).bind(format!("{id}@example.test")).execute(&pool).await.unwrap();
-            sqlx::query("INSERT INTO management_sessions(id,account_id,token_hash,expires_at) VALUES($1,$2,$3,now()+interval '1 hour')")
-                .bind(Uuid::new_v4()).bind(id).bind(Sha256::digest(token.as_bytes()).as_slice()).execute(&pool).await.unwrap();
         }
         let upstream = Arc::new(Upstream::default());
         let poll_state = upstream.clone();
@@ -171,9 +169,22 @@ impl Fixture {
             CodexAuth::new(client.clone(), upstream_url.clone()),
             ClaudeAuth::new(client, format!("{upstream_url}/claude/token")),
         ));
-        let first = router(ManagementState::new(store, manager.clone(), false), None);
+        let first = router(
+            ManagementState::new(
+                store,
+                manager.clone(),
+                false,
+                ManagementJwt::new(common::JWT_SECRET).unwrap(),
+            ),
+            None,
+        );
         let second = router(
-            ManagementState::new(second_store, other_manager.clone(), false),
+            ManagementState::new(
+                second_store,
+                other_manager.clone(),
+                false,
+                ManagementJwt::new(common::JWT_SECRET).unwrap(),
+            ),
             None,
         );
         Self {
@@ -195,7 +206,7 @@ impl Fixture {
             &self.first,
             "POST",
             "/management/providers",
-            Some(OWNER_SESSION),
+            Some(OWNER),
             json!({"kind":kind,"label":"OAuth provider"}),
         )
         .await;
@@ -220,7 +231,7 @@ async fn call(
     app: &Router,
     method: &str,
     path: &str,
-    session: Option<&str>,
+    account_id: Option<Uuid>,
     body: Value,
 ) -> (StatusCode, Value) {
     let mut request = Request::builder()
@@ -228,7 +239,8 @@ async fn call(
         .uri(path)
         .header("content-type", "application/json")
         .header("X-LLMProxy-Management", "1");
-    if let Some(token) = session {
+    if let Some(account_id) = account_id {
+        let token = common::management_token(account_id, common::JWT_SECRET);
         request = request.header("cookie", format!("llmproxy_session={token}"));
     }
     let response = app
@@ -252,60 +264,43 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
     let codex = f.provider("codex").await;
     let claude = f.provider("claude").await;
     let codex_path = format!("/management/providers/{codex}/logins");
-    for session in [None, Some("invalid-session")] {
-        assert_eq!(
-            call(&f.first, "POST", &codex_path, session, json!({}))
-                .await
-                .0,
-            StatusCode::UNAUTHORIZED
-        );
-    }
     assert_eq!(
-        call(
-            &f.first,
-            "POST",
-            &codex_path,
-            Some(FOREIGN_SESSION),
-            json!({})
-        )
-        .await
-        .0,
+        call(&f.first, "POST", &codex_path, None, json!({})).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&f.first, "POST", &codex_path, Some(FOREIGN), json!({}))
+            .await
+            .0,
         StatusCode::NOT_FOUND
     );
-    let (status, login) = call(
-        &f.first,
-        "POST",
-        &codex_path,
-        Some(OWNER_SESSION),
-        json!({}),
-    )
-    .await;
+    let (status, login) = call(&f.first, "POST", &codex_path, Some(OWNER), json!({})).await;
     assert_eq!(status, StatusCode::CREATED, "{login}");
     assert_eq!(login["user_code"], "ABCD");
     assert!(login.get("device_auth_id").is_none());
     let path = format!("{codex_path}/{}", login["id"].as_str().unwrap());
     assert_eq!(
-        call(&f.second, "GET", &path, Some(FOREIGN_SESSION), json!({}))
+        call(&f.second, "GET", &path, Some(FOREIGN), json!({}))
             .await
             .0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        call(&f.second, "GET", &path, Some(OWNER_SESSION), json!({}))
+        call(&f.second, "GET", &path, Some(OWNER), json!({}))
             .await
             .1["status"],
         "pending"
     );
     let complete = format!("{path}/complete");
     assert_eq!(
-        call(&f.second, "POST", &complete, Some(OWNER_SESSION), json!({}))
+        call(&f.second, "POST", &complete, Some(OWNER), json!({}))
             .await
             .0,
         StatusCode::ACCEPTED
     );
     assert_eq!(f.upstream.polls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        call(&f.first, "POST", &complete, Some(OWNER_SESSION), json!({}))
+        call(&f.first, "POST", &complete, Some(OWNER), json!({}))
             .await
             .0,
         StatusCode::ACCEPTED
@@ -316,12 +311,12 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
         "early polling contacted upstream"
     );
     sqlx::query("UPDATE provider_login_sessions SET next_poll_at=now()-interval '1 second' WHERE provider_id=$1").bind(&codex).execute(&f.pool).await.unwrap();
-    let (status, done) = call(&f.first, "POST", &complete, Some(OWNER_SESSION), json!({})).await;
+    let (status, done) = call(&f.first, "POST", &complete, Some(OWNER), json!({})).await;
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(done["status"], "completed");
     assert!(!done.to_string().contains("codex-access"));
     assert_eq!(
-        call(&f.second, "POST", &complete, Some(OWNER_SESSION), json!({}))
+        call(&f.second, "POST", &complete, Some(OWNER), json!({}))
             .await
             .0,
         StatusCode::OK
@@ -331,14 +326,7 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
     assert_eq!(stored, ("codex-refresh".into(), 1));
 
     let claude_path = format!("/management/providers/{claude}/logins");
-    let (_, login) = call(
-        &f.first,
-        "POST",
-        &claude_path,
-        Some(OWNER_SESSION),
-        json!({}),
-    )
-    .await;
+    let (_, login) = call(&f.first, "POST", &claude_path, Some(OWNER), json!({})).await;
     let url = reqwest::Url::parse(login["authorization_url"].as_str().unwrap()).unwrap();
     assert_eq!(url.origin().ascii_serialization(), "https://claude.com");
     let query = url
@@ -369,7 +357,7 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
                 &f.second,
                 "POST",
                 &complete,
-                Some(OWNER_SESSION),
+                Some(OWNER),
                 json!({"code":code})
             )
             .await
@@ -384,7 +372,7 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
             &f.second,
             "POST",
             &complete,
-            Some(FOREIGN_SESSION),
+            Some(FOREIGN),
             json!({"code":code})
         )
         .await
@@ -395,7 +383,7 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
         &f.second,
         "POST",
         &complete,
-        Some(OWNER_SESSION),
+        Some(OWNER),
         json!({"code":code}),
     )
     .await;
@@ -404,20 +392,17 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
     let payload = f.upstream.bodies.lock().unwrap()[0].clone();
     assert_eq!(payload["code_verifier"], verifier);
     assert_eq!(payload["state"], query["state"].as_ref());
-    let stored:(Value,Option<Value>,i64)=sqlx::query_as("SELECT c.credentials,c.oauth_account,p.login_generation FROM claude_credentials c JOIN provider_instances p ON p.id=c.provider_id WHERE c.provider_id=$1").bind(&claude).fetch_one(&f.pool).await.unwrap();
+    let stored = PgStore::new(f.pool.clone())
+        .credentials(&claude, llmproxy::core::ProviderKind::Claude)
+        .await
+        .unwrap();
+    assert_eq!(stored.refresh_token.as_deref(), Some("claude-refresh-2"));
+    assert!(stored.expires_at.unwrap() > chrono::Utc::now());
     assert_eq!(
-        stored.0["claudeAiOauth"]["refreshToken"],
-        "claude-refresh-2"
+        stored.config.unwrap(),
+        json!({"hasCompletedOnboarding":true})
     );
-    assert!(
-        stored.0["claudeAiOauth"]["expiresAt"].as_i64().unwrap()
-            > chrono::Utc::now().timestamp_millis()
-    );
-    assert!(
-        stored.1.is_none(),
-        "optional profile metadata should not gate login"
-    );
-    assert_eq!(stored.2, 1);
+    assert_eq!(stored.login_generation, 1);
     let cleared: (Option<String>, Option<String>) = sqlx::query_as(
         "SELECT state,code_verifier FROM provider_login_sessions WHERE provider_id=$1",
     )
@@ -431,7 +416,7 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
             &f.first,
             "POST",
             &complete,
-            Some(OWNER_SESSION),
+            Some(OWNER),
             json!({"code":"replay#ignored"})
         )
         .await
@@ -440,16 +425,9 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
     );
     assert_eq!(f.upstream.exchanges.load(Ordering::SeqCst), 2);
 
-    let (_, next) = call(
-        &f.first,
-        "POST",
-        &claude_path,
-        Some(OWNER_SESSION),
-        json!({}),
-    )
-    .await;
+    let (_, next) = call(&f.first, "POST", &claude_path, Some(OWNER), json!({})).await;
     assert_eq!(
-        call(&f.second, "GET", &path, Some(OWNER_SESSION), json!({}))
+        call(&f.second, "GET", &path, Some(OWNER), json!({}))
             .await
             .0,
         StatusCode::NOT_FOUND
@@ -467,13 +445,22 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
         &f.second,
         "POST",
         &new_path,
-        Some(OWNER_SESSION),
+        Some(OWNER),
         json!({"code":format!("rejected-code#{state}")}),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{error}");
     assert!(!error.to_string().contains("SECRET"));
-    assert_eq!(sqlx::query_scalar::<_,String>("SELECT credentials #>> '{claudeAiOauth,refreshToken}' FROM claude_credentials WHERE provider_id=$1").bind(&claude).fetch_one(&f.pool).await.unwrap(),"claude-refresh-2");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT refresh_token FROM provider_credentials WHERE provider_id=$1"
+        )
+        .bind(&claude)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap(),
+        "claude-refresh-2"
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT login_generation FROM provider_instances WHERE id=$1")
             .bind(&claude)
@@ -487,7 +474,7 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
             &f.first,
             "POST",
             &new_path,
-            Some(OWNER_SESSION),
+            Some(OWNER),
             json!({"code":format!("rejected-code#{state}")})
         )
         .await
@@ -497,14 +484,7 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
 
     f.upstream.reject.store(false, Ordering::SeqCst);
     f.upstream.malformed.store(true, Ordering::SeqCst);
-    let (_, malformed) = call(
-        &f.first,
-        "POST",
-        &claude_path,
-        Some(OWNER_SESSION),
-        json!({}),
-    )
-    .await;
+    let (_, malformed) = call(&f.first, "POST", &claude_path, Some(OWNER), json!({})).await;
     let malformed_url =
         reqwest::Url::parse(malformed["authorization_url"].as_str().unwrap()).unwrap();
     let state = malformed_url
@@ -520,23 +500,25 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
             "{claude_path}/{}/complete",
             malformed["id"].as_str().unwrap()
         ),
-        Some(OWNER_SESSION),
+        Some(OWNER),
         json!({"code":format!("incomplete#{state}")}),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(!error.to_string().contains("SECRET"));
-    assert_eq!(sqlx::query_scalar::<_, String>("SELECT credentials #>> '{claudeAiOauth,refreshToken}' FROM claude_credentials WHERE provider_id=$1").bind(&claude).fetch_one(&f.pool).await.unwrap(), "claude-refresh-2");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT refresh_token FROM provider_credentials WHERE provider_id=$1"
+        )
+        .bind(&claude)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap(),
+        "claude-refresh-2"
+    );
 
     f.upstream.malformed.store(false, Ordering::SeqCst);
-    let (_, replacement) = call(
-        &f.first,
-        "POST",
-        &claude_path,
-        Some(OWNER_SESSION),
-        json!({}),
-    )
-    .await;
+    let (_, replacement) = call(&f.first, "POST", &claude_path, Some(OWNER), json!({})).await;
     let replacement_url =
         reqwest::Url::parse(replacement["authorization_url"].as_str().unwrap()).unwrap();
     let state = replacement_url
@@ -552,35 +534,22 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
             "{claude_path}/{}/complete",
             replacement["id"].as_str().unwrap()
         ),
-        Some(OWNER_SESSION),
+        Some(OWNER),
         json!({"code":format!("replacement#{state}")}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{done}");
-    let replacement: (String, i64) = sqlx::query_as("SELECT c.credentials #>> '{claudeAiOauth,refreshToken}',p.login_generation FROM claude_credentials c JOIN provider_instances p ON p.id=c.provider_id WHERE c.provider_id=$1")
+    let replacement: (String, i64) = sqlx::query_as("SELECT c.refresh_token,p.login_generation FROM provider_credentials c JOIN provider_instances p ON p.id=c.provider_id WHERE c.provider_id=$1")
         .bind(&claude).fetch_one(&f.pool).await.unwrap();
     assert_eq!(replacement, ("claude-refresh-5".into(), 2));
 
-    let (_, expired) = call(
-        &f.first,
-        "POST",
-        &codex_path,
-        Some(OWNER_SESSION),
-        json!({}),
-    )
-    .await;
+    let (_, expired) = call(&f.first, "POST", &codex_path, Some(OWNER), json!({})).await;
     sqlx::query("UPDATE provider_login_sessions SET expires_at=now()-interval '1 second' WHERE provider_id=$1").bind(&codex).execute(&f.pool).await.unwrap();
     let expired_path = format!("{codex_path}/{}", expired["id"].as_str().unwrap());
     assert_eq!(
-        call(
-            &f.second,
-            "GET",
-            &expired_path,
-            Some(OWNER_SESSION),
-            json!({})
-        )
-        .await
-        .1["status"],
+        call(&f.second, "GET", &expired_path, Some(OWNER), json!({}))
+            .await
+            .1["status"],
         "expired"
     );
     assert_eq!(
@@ -588,7 +557,7 @@ async fn browser_logins_are_owned_persistent_single_use_and_refreshable() {
             &f.second,
             "POST",
             &format!("{expired_path}/complete"),
-            Some(OWNER_SESSION),
+            Some(OWNER),
             json!({})
         )
         .await
@@ -605,7 +574,7 @@ async fn dropped_completion_and_expiry_do_not_discard_an_exchange() {
     let f = Fixture::new().await;
     let provider = f.provider("claude").await;
     let start = format!("/management/providers/{provider}/logins");
-    let (_, login) = call(&f.first, "POST", &start, Some(OWNER_SESSION), json!({})).await;
+    let (_, login) = call(&f.first, "POST", &start, Some(OWNER), json!({})).await;
     let login_id = login["id"].as_str().unwrap();
     let status_path = format!("{start}/{login_id}");
     let complete = format!("{status_path}/complete");
@@ -624,7 +593,7 @@ async fn dropped_completion_and_expiry_do_not_discard_an_exchange() {
             &app,
             "POST",
             &complete,
-            Some(OWNER_SESSION),
+            Some(OWNER),
             json!({"code":format!("first#{state}")}),
         )
         .await
@@ -636,7 +605,7 @@ async fn dropped_completion_and_expiry_do_not_discard_an_exchange() {
             &f.second,
             "POST",
             &format!("{status_path}/complete"),
-            Some(OWNER_SESSION),
+            Some(OWNER),
             json!({"code":"concurrent#unused"})
         )
         .await
@@ -646,7 +615,7 @@ async fn dropped_completion_and_expiry_do_not_discard_an_exchange() {
     tokio::time::sleep(std::time::Duration::from_millis(550)).await;
     tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        PgStore::new(f.second_pool.clone()).cleanup_expired_sessions(),
+        PgStore::new(f.second_pool.clone()).cleanup_expired_provider_logins(),
     )
     .await
     .unwrap()
@@ -664,9 +633,8 @@ async fn dropped_completion_and_expiry_do_not_discard_an_exchange() {
     );
     let app = f.second.clone();
     let start_copy = start.clone();
-    let replacement = tokio::spawn(async move {
-        call(&app, "POST", &start_copy, Some(OWNER_SESSION), json!({})).await
-    });
+    let replacement =
+        tokio::spawn(async move { call(&app, "POST", &start_copy, Some(OWNER), json!({})).await });
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     assert!(
         !replacement.is_finished(),
@@ -677,7 +645,7 @@ async fn dropped_completion_and_expiry_do_not_discard_an_exchange() {
     let (status, _) = replacement.await.unwrap();
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(f.upstream.exchanges.load(Ordering::SeqCst), 1);
-    let saved:(String,i64)=sqlx::query_as("SELECT c.credentials #>> '{claudeAiOauth,refreshToken}',p.login_generation FROM claude_credentials c JOIN provider_instances p ON p.id=c.provider_id WHERE c.provider_id=$1").bind(&provider).fetch_one(&f.pool).await.unwrap();
+    let saved:(String,i64)=sqlx::query_as("SELECT c.refresh_token,p.login_generation FROM provider_credentials c JOIN provider_instances p ON p.id=c.provider_id WHERE c.provider_id=$1").bind(&provider).fetch_one(&f.pool).await.unwrap();
     assert_eq!(saved, ("claude-refresh-1".into(), 1));
     f.close().await;
 }

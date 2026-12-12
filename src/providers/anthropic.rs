@@ -14,7 +14,7 @@ use super::parse_usage;
 use crate::{
     core::{
         ContentPart, ErrorKind, EventStream, FinishReason, InferenceRequest, Provider,
-        ProviderEvent, ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
+        ProviderEvent, ProviderKind, ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
     },
     metrics::{Metrics, Stage},
     store::PgStore,
@@ -212,10 +212,15 @@ impl Provider for AnthropicProvider {
         let timer = self.metrics.time_stage(Stage::CredentialRead);
         let loaded = tokio::select! {
             _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
-            result = self.store.anthropic_api_key(provider_id) => result,
+            result = self.store.credentials(provider_id, ProviderKind::Anthropic) => result,
         };
         drop(timer);
-        let api_key = loaded?;
+        let api_key = loaded?.access_token.ok_or_else(|| {
+            ProxyError::new(
+                ErrorKind::UpstreamAuth,
+                "Anthropic API key is not configured",
+            )
+        })?;
         let mut response = send(
             &self.client,
             &self.messages_url,

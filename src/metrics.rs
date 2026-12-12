@@ -145,43 +145,19 @@ impl Metrics {
             .observe(elapsed.as_secs_f64());
     }
 
-    pub fn started(&self, provider: &str, api_token_id: Option<uuid::Uuid>) {
+    pub fn started(&self, provider: &str, api_token_id: uuid::Uuid) {
         self.active
             .get_or_create(&vec![
                 ("provider", provider.into()),
-                (
-                    "api_token_id",
-                    api_token_id.map(|id| id.to_string()).unwrap_or_default(),
-                ),
-                (
-                    "auth_source",
-                    if api_token_id.is_some() {
-                        "api_token"
-                    } else {
-                        "ip"
-                    }
-                    .into(),
-                ),
+                ("api_token_id", api_token_id.to_string()),
             ])
             .inc();
     }
 
-    pub fn rejected(&self, api_token_id: Option<uuid::Uuid>, error: ErrorKind) {
+    pub fn rejected(&self, api_token_id: uuid::Uuid, error: ErrorKind) {
         self.rejected
             .get_or_create(&vec![
-                (
-                    "api_token_id",
-                    api_token_id.map(|id| id.to_string()).unwrap_or_default(),
-                ),
-                (
-                    "auth_source",
-                    if api_token_id.is_some() {
-                        "api_token"
-                    } else {
-                        "ip"
-                    }
-                    .into(),
-                ),
+                ("api_token_id", api_token_id.to_string()),
                 ("error_kind", error.as_str().into()),
             ])
             .inc();
@@ -190,26 +166,14 @@ impl Metrics {
     pub fn finished(
         &self,
         provider: &str,
-        api_token_id: Option<uuid::Uuid>,
+        api_token_id: uuid::Uuid,
         outcome: &str,
         elapsed: Duration,
         usage: Option<&Usage>,
     ) {
         let mut labels = vec![
             ("provider", provider.into()),
-            (
-                "api_token_id",
-                api_token_id.map(|id| id.to_string()).unwrap_or_default(),
-            ),
-            (
-                "auth_source",
-                if api_token_id.is_some() {
-                    "api_token"
-                } else {
-                    "ip"
-                }
-                .into(),
-            ),
+            ("api_token_id", api_token_id.to_string()),
         ];
         self.active.get_or_create(&labels).dec();
         self.latency

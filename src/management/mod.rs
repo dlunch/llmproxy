@@ -1,10 +1,13 @@
 mod auth;
 pub mod oauth;
 
+use auth::AccountId;
+pub use auth::ManagementJwt;
+
 use std::{collections::HashSet, sync::Arc};
 
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware,
@@ -21,8 +24,7 @@ use crate::{
     store::{
         PgStore,
         management::{
-            ManagedAccount, ManagedApiToken, ManagedProvider, ManagementSession,
-            RoutingConfiguration, TokenMetrics,
+            ManagedAccount, ManagedApiToken, ManagedProvider, RoutingConfiguration, TokenMetrics,
         },
     },
 };
@@ -32,15 +34,22 @@ pub struct ManagementState {
     pub(crate) store: PgStore,
     pub(crate) password_jobs: Arc<Semaphore>,
     pub(crate) cookie_secure: bool,
+    jwt: Arc<ManagementJwt>,
     pub(crate) oauth: Arc<oauth::OAuthManager>,
 }
 
 impl ManagementState {
-    pub fn new(store: PgStore, oauth: Arc<oauth::OAuthManager>, cookie_secure: bool) -> Self {
+    pub fn new(
+        store: PgStore,
+        oauth: Arc<oauth::OAuthManager>,
+        cookie_secure: bool,
+        jwt: ManagementJwt,
+    ) -> Self {
         Self {
             store,
             password_jobs: Arc::new(Semaphore::new(4)),
             cookie_secure,
+            jwt: Arc::new(jwt),
             oauth,
         }
     }
@@ -57,8 +66,7 @@ pub fn router(state: ManagementState, dashboard_origin: Option<HeaderValue>) -> 
         .route("/providers/{id}", get(provider).patch(update_provider))
         .route("/providers/{id}/api-key", put(save_api_key))
         .route("/routing", get(routing).put(replace_routing))
-        .merge(oauth::router())
-        .route_layer(middleware::from_fn_with_state(state.clone(), auth::session));
+        .merge(oauth::router());
     let app = Router::new()
         .nest(
             "/management",
@@ -144,35 +152,35 @@ fn label(value: &str) -> Result<&str, ProxyError> {
 
 async fn account(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
 ) -> Result<Json<ManagedAccount>, ProxyError> {
-    Ok(Json(state.store.managed_account(session.account_id).await?))
+    Ok(Json(state.store.managed_account(account_id).await?))
 }
 
 async fn update_account(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
     body: Result<Json<LabelRequest>, JsonRejection>,
 ) -> Result<Json<ManagedAccount>, ProxyError> {
     let body = read_json(body)?;
     Ok(Json(
         state
             .store
-            .update_account_label(session.account_id, label(&body.label)?)
+            .update_account_label(account_id, label(&body.label)?)
             .await?,
     ))
 }
 
 async fn api_tokens(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
 ) -> Result<Json<Vec<ManagedApiToken>>, ProxyError> {
-    Ok(Json(state.store.api_tokens(session.account_id).await?))
+    Ok(Json(state.store.api_tokens(account_id).await?))
 }
 
 async fn create_api_token(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
     body: Result<Json<LabelRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<IssuedApiToken>), ProxyError> {
     let body = read_json(body)?;
@@ -180,7 +188,7 @@ async fn create_api_token(
     let metadata = state
         .store
         .create_api_token(
-            session.account_id,
+            account_id,
             label(&body.label)?,
             &Sha256::digest(token.as_bytes()),
         )
@@ -193,45 +201,39 @@ async fn create_api_token(
 
 async fn revoke_api_token(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ProxyError> {
-    state.store.revoke_api_token(session.account_id, id).await?;
+    state.store.revoke_api_token(account_id, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn token_metrics(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
     Path(id): Path<Uuid>,
 ) -> Result<Json<TokenMetrics>, ProxyError> {
-    Ok(Json(
-        state.store.token_metrics(session.account_id, id).await?,
-    ))
+    Ok(Json(state.store.token_metrics(account_id, id).await?))
 }
 
 async fn providers(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
 ) -> Result<Json<Vec<ManagedProvider>>, ProxyError> {
-    Ok(Json(
-        state.store.managed_providers(session.account_id).await?,
-    ))
+    Ok(Json(state.store.managed_providers(account_id).await?))
 }
 
 async fn provider(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
     Path(id): Path<String>,
 ) -> Result<Json<ManagedProvider>, ProxyError> {
-    Ok(Json(
-        state.store.owned_provider(session.account_id, &id).await?,
-    ))
+    Ok(Json(state.store.owned_provider(account_id, &id).await?))
 }
 
 async fn register_provider(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
     body: Result<Json<ProviderRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ManagedProvider>), ProxyError> {
     let body = read_json(body)?;
@@ -241,7 +243,7 @@ async fn register_provider(
             state
                 .store
                 .register_provider(
-                    session.account_id,
+                    account_id,
                     body.kind,
                     label(&body.label)?,
                     body.enabled.unwrap_or(true),
@@ -253,7 +255,7 @@ async fn register_provider(
 
 async fn update_provider(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
     Path(id): Path<String>,
     body: Result<Json<ProviderPatch>, JsonRejection>,
 ) -> Result<Json<ManagedProvider>, ProxyError> {
@@ -268,14 +270,14 @@ async fn update_provider(
     Ok(Json(
         state
             .store
-            .update_provider(session.account_id, &id, label, body.enabled)
+            .update_provider(account_id, &id, label, body.enabled)
             .await?,
     ))
 }
 
 async fn save_api_key(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
     Path(id): Path<String>,
     body: Result<Json<ApiKeyRequest>, JsonRejection>,
 ) -> Result<Json<ManagedProvider>, ProxyError> {
@@ -291,7 +293,7 @@ async fn save_api_key(
             "API key must contain 1 to 1024 printable ASCII characters",
         ));
     }
-    let provider = state.store.owned_provider(session.account_id, &id).await?;
+    let provider = state.store.owned_provider(account_id, &id).await?;
     if provider.kind != ProviderKind::Anthropic {
         return Err(ProxyError::new(
             ErrorKind::InvalidRequest,
@@ -307,19 +309,14 @@ async fn save_api_key(
 
 async fn routing(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
 ) -> Result<Json<RoutingConfiguration>, ProxyError> {
-    Ok(Json(
-        state
-            .store
-            .routing_configuration(session.account_id)
-            .await?,
-    ))
+    Ok(Json(state.store.routing_configuration(account_id).await?))
 }
 
 async fn replace_routing(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
     body: Result<Json<RoutingConfiguration>, JsonRejection>,
 ) -> Result<Json<RoutingConfiguration>, ProxyError> {
     let body = read_json(body)?;
@@ -347,9 +344,6 @@ async fn replace_routing(
             ));
         }
     }
-    state
-        .store
-        .replace_routing(session.account_id, &body)
-        .await?;
+    state.store.replace_routing(account_id, &body).await?;
     Ok(Json(body))
 }

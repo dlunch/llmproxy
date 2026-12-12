@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     extract::{Path, State, rejection::JsonRejection},
     http::StatusCode,
     routing::{get, post},
@@ -17,14 +17,10 @@ use crate::{
         claude::ClaudeAuth,
         codex::{CodexAuth, LoginPoll},
     },
-    store::{
-        PgStore,
-        management::ManagementSession,
-        oauth::{LoginCredentials, ProviderLogin},
-    },
+    store::{PgStore, oauth::ProviderLogin},
 };
 
-use super::ManagementState;
+use super::{ManagementState, auth::AccountId};
 
 pub struct OAuthManager {
     store: PgStore,
@@ -281,7 +277,7 @@ impl OAuthManager {
                 .await
                 .map(|poll| match poll {
                     LoginPoll::Pending => None,
-                    LoginPoll::Complete(credentials) => Some(LoginCredentials::Codex(credentials)),
+                    LoginPoll::Complete(credentials) => Some(credentials),
                 }),
             ProviderKind::Claude => self
                 .claude
@@ -298,7 +294,7 @@ impl OAuthManager {
                         .expect("pending Claude login has a verifier"),
                 )
                 .await
-                .map(|credentials| Some(LoginCredentials::Claude(credentials))),
+                .map(Some),
             ProviderKind::Anthropic => unreachable!("API-key providers never start a login"),
         };
         match result {
@@ -331,37 +327,37 @@ impl OAuthManager {
 
 async fn start(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
     Path(provider_id): Path<String>,
 ) -> Result<(StatusCode, Json<StartedLogin>), ProxyError> {
     state
         .oauth
-        .start(session.account_id, provider_id)
+        .start(account_id, provider_id)
         .await
         .map(|login| (StatusCode::CREATED, Json(login)))
 }
 
 async fn status(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
     Path((provider_id, id)): Path<(String, Uuid)>,
 ) -> Result<Json<LoginStatus>, ProxyError> {
     let login = state
         .store
-        .provider_login(session.account_id, &provider_id, id)
+        .provider_login(account_id, &provider_id, id)
         .await?;
     Ok(Json(LoginStatus::from(&login)))
 }
 
 async fn complete(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
     Path((provider_id, id)): Path<(String, Uuid)>,
     request: Result<Json<CompleteLogin>, JsonRejection>,
 ) -> Result<(StatusCode, Json<LoginStatus>), ProxyError> {
     let request = super::read_json(request)?;
     state
         .oauth
-        .complete(session.account_id, provider_id, id, request)
+        .complete(account_id, provider_id, id, request)
         .await
 }

@@ -55,6 +55,11 @@ spec:
                 secretKeyRef:
                   name: {{ required "database.existingSecret must name an existing PostgreSQL Secret" .Values.database.existingSecret | quote }}
                   key: {{ .Values.database.key | quote }}
+            - name: MANAGEMENT_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "managementJwt.existingSecret must name an existing signing Secret" .Values.managementJwt.existingSecret | quote }}
+                  key: {{ .Values.managementJwt.key | quote }}
           ports:
             - name: http
               containerPort: 8080

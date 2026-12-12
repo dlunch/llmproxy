@@ -28,14 +28,14 @@ use tokio_util::{
 use uuid::Uuid;
 
 use crate::core::{
-    ErrorKind, EventStream, FinishReason, InferenceRequest, Provider, ProviderEvent, ProxyError,
-    Role, Tool, ToolChoice, Usage, WebSearchStatus,
+    ErrorKind, EventStream, FinishReason, InferenceRequest, Provider, ProviderEvent, ProviderKind,
+    ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
 };
 
 use super::anthropic::{content_blocks, system_text};
 use super::{auth_json, credentials_need_refresh, parse_usage};
 use crate::metrics::{Metrics, Stage};
-use crate::store::{ClaudeCredentials, PgStore, QuotaWindow};
+use crate::store::{PgStore, ProviderCredentials, QuotaWindow};
 
 const DEFAULT_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const DEFAULT_SCOPES: &str = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins";
@@ -99,7 +99,7 @@ impl ClaudeAuth {
         code: &str,
         state: &str,
         code_verifier: &str,
-    ) -> Result<ClaudeCredentials, ProxyError> {
+    ) -> Result<ProviderCredentials, ProxyError> {
         let response = self.client.post(&self.token_url)
             .timeout(Duration::from_secs(30))
             .json(&json!({"grant_type":"authorization_code","code":code,"state":state,
@@ -127,23 +127,29 @@ impl ClaudeAuth {
                     "organizationUuid":tokens.organization.as_ref().and_then(|organization| organization["uuid"].as_str())})
             })
         });
-        let mut oauth = serde_json::Map::new();
-        tokens.apply(&mut oauth)?;
-        Ok(ClaudeCredentials {
-            credentials: json!({"claudeAiOauth":oauth}),
-            oauth_account,
-            user_id: None,
-            has_completed_onboarding: true,
+        let mut config = json!({"hasCompletedOnboarding":true});
+        if let Some(account) = oauth_account {
+            config["oauthAccount"] = account;
+        }
+        let mut credentials = ProviderCredentials {
+            access_token: None,
+            refresh_token: None,
+            expires_at: None,
+            account_id: None,
+            metadata: Some(json!({"claudeAiOauth":{}})),
+            config: Some(config),
             updated_at: Utc::now(),
             login_generation: 0,
-        })
+        };
+        tokens.apply(&mut credentials)?;
+        Ok(credentials)
     }
 
     async fn refresh(
         &self,
-        oauth: &mut serde_json::Map<String, Value>,
+        oauth: &serde_json::Map<String, Value>,
         refresh_token: &str,
-    ) -> Result<(), ProxyError> {
+    ) -> Result<TokenResponse, ProxyError> {
         let invalid =
             || ProxyError::new(ErrorKind::UpstreamAuth, "Invalid Claude OAuth credentials");
         let client_id = match oauth.get("clientId") {
@@ -168,16 +174,13 @@ impl ClaudeAuth {
             .timeout(Duration::from_secs(30))
             .json(&json!({"grant_type":"refresh_token","refresh_token":refresh_token,"client_id":client_id,"scope":scopes}))
             .send().await.map_err(|_| ProxyError::new(ErrorKind::UpstreamAuth, "Claude credential refresh failed"))?;
-        let invalid_response =
-            || ProxyError::new(ErrorKind::UpstreamAuth, "Invalid Claude token response");
-        let tokens: TokenResponse =
-            serde_json::from_value(auth_json(response).await?).map_err(|_| invalid_response())?;
-        tokens.apply(oauth)
+        serde_json::from_value(auth_json(response).await?)
+            .map_err(|_| ProxyError::new(ErrorKind::UpstreamAuth, "Invalid Claude token response"))
     }
 }
 
 impl TokenResponse {
-    fn apply(self, oauth: &mut serde_json::Map<String, Value>) -> Result<(), ProxyError> {
+    fn apply(self, credentials: &mut ProviderCredentials) -> Result<bool, ProxyError> {
         let invalid_response =
             || ProxyError::new(ErrorKind::UpstreamAuth, "Invalid Claude token response");
         if self.access_token.is_empty()
@@ -201,24 +204,29 @@ impl TokenResponse {
                     .ok_or_else(invalid_response)
             })
             .transpose()?;
-        oauth.insert("accessToken".into(), json!(self.access_token));
-        oauth.insert("expiresAt".into(), json!(expires.timestamp_millis()));
+        let expires_at = DateTime::from_timestamp_millis(expires.timestamp_millis());
+        let changed = credentials.access_token.as_ref() != Some(&self.access_token)
+            || self
+                .refresh_token
+                .as_ref()
+                .is_some_and(|token| Some(token) != credentials.refresh_token.as_ref())
+            || credentials.expires_at != expires_at;
+        credentials.access_token = Some(self.access_token);
+        credentials.expires_at = expires_at;
         if let Some(refresh_token) = self.refresh_token {
-            oauth.insert("refreshToken".into(), json!(refresh_token));
+            credentials.refresh_token = Some(refresh_token);
         }
+        let oauth = &mut credentials
+            .metadata
+            .as_mut()
+            .expect("Claude OAuth metadata")["claudeAiOauth"];
         if let Some(scope) = self.scope {
-            oauth.insert(
-                "scopes".into(),
-                json!(scope.split_whitespace().collect::<Vec<_>>()),
-            );
+            oauth["scopes"] = json!(scope.split_whitespace().collect::<Vec<_>>());
         }
         if let Some(expires) = refresh_expires {
-            oauth.insert(
-                "refreshTokenExpiresAt".into(),
-                json!(expires.timestamp_millis()),
-            );
+            oauth["refreshTokenExpiresAt"] = json!(expires.timestamp_millis());
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -252,25 +260,25 @@ impl ClaudeProvider {
         provider_id: &str,
         rejected: Option<(&str, i64)>,
         cancellation: &CancellationToken,
-    ) -> Result<ClaudeCredentials, ProxyError> {
+    ) -> Result<ProviderCredentials, ProxyError> {
         if rejected.is_none() {
             let timer = self.metrics.time_stage(Stage::CredentialRead);
             let loaded = tokio::select! {
                 _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
-                result = self.store.claude_credentials(provider_id) => result,
+                result = self.store.credentials(provider_id, ProviderKind::Claude) => result,
             };
             drop(timer);
             let credentials = loaded?;
-            let oauth = &credentials.credentials["claudeAiOauth"];
-            let expires_at = oauth["expiresAt"]
-                .as_i64()
-                .and_then(DateTime::from_timestamp_millis);
-            if !oauth["refreshToken"]
-                .as_str()
-                .is_some_and(|token| !token.is_empty())
-                || !credentials_need_refresh(expires_at, credentials.updated_at)
+            if credentials
+                .refresh_token
+                .as_ref()
+                .is_none_or(String::is_empty)
+                || !credentials_need_refresh(credentials.expires_at, credentials.updated_at)
             {
-                if expires_at.is_some_and(|expiry| expiry <= Utc::now()) {
+                if credentials
+                    .expires_at
+                    .is_some_and(|expiry| expiry <= Utc::now())
+                {
                     return Err(ProxyError::new(
                         ErrorKind::UpstreamAuth,
                         "Claude access token expired",
@@ -282,7 +290,7 @@ impl ClaudeProvider {
         let timer = self.metrics.time_stage(Stage::CredentialLock);
         let locked = tokio::select! {
             _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
-            result = self.store.lock_claude_credentials(provider_id) => result,
+            result = self.store.lock_credentials(provider_id, ProviderKind::Claude) => result,
         };
         drop(timer);
         let (transaction, credentials) = locked?;
@@ -302,10 +310,10 @@ impl ClaudeProvider {
         &self,
         provider_id: &str,
         transaction: Transaction<'static, Postgres>,
-        mut credentials: ClaudeCredentials,
+        mut credentials: ProviderCredentials,
         rejected_token: Option<&str>,
         refresh_stage: Stage,
-    ) -> Result<ClaudeCredentials, ProxyError> {
+    ) -> Result<ProviderCredentials, ProxyError> {
         let auth = self.auth.clone();
         let id = provider_id.to_owned();
         let metrics = self.metrics.clone();
@@ -314,9 +322,9 @@ impl ClaudeProvider {
         self.workers
             .spawn(async move {
                 let oauth = credentials
-                    .credentials
-                    .get_mut("claudeAiOauth")
-                    .and_then(Value::as_object_mut);
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata["claudeAiOauth"].as_object());
                 let Some(oauth) = oauth else {
                     if rejected_token.is_some() {
                         return Err(ProxyError::new(
@@ -327,25 +335,20 @@ impl ClaudeProvider {
                     transaction.commit().await?;
                     return Ok(credentials);
                 };
-                let expires_at = oauth
-                    .get("expiresAt")
-                    .and_then(Value::as_i64)
-                    .and_then(DateTime::from_timestamp_millis);
                 let refresh = match &rejected_token {
-                    Some(rejected) => {
-                        oauth.get("accessToken").and_then(Value::as_str) == Some(rejected.as_str())
+                    Some(rejected) => credentials.access_token.as_ref() == Some(rejected),
+                    None => {
+                        credentials_need_refresh(credentials.expires_at, credentials.updated_at)
                     }
-                    None => credentials_need_refresh(expires_at, credentials.updated_at),
                 };
                 if !refresh {
                     transaction.commit().await?;
                     return Ok(credentials);
                 }
-                let refresh_token = oauth
-                    .get("refreshToken")
-                    .and_then(Value::as_str)
-                    .filter(|token| !token.is_empty())
-                    .map(str::to_owned);
+                let refresh_token = credentials
+                    .refresh_token
+                    .as_deref()
+                    .filter(|token| !token.is_empty());
                 let Some(refresh_token) = refresh_token else {
                     if rejected_token.is_some() {
                         return Err(ProxyError::new(
@@ -357,8 +360,9 @@ impl ClaudeProvider {
                     return Ok(credentials);
                 };
                 let _timer = metrics.time_stage(refresh_stage);
-                auth.refresh(oauth, &refresh_token).await?;
-                PgStore::save_claude_credentials(transaction, &id, &credentials).await?;
+                let tokens = auth.refresh(oauth, refresh_token).await?;
+                let changed = tokens.apply(&mut credentials)?;
+                PgStore::save_credentials(transaction, &id, &credentials, changed).await?;
                 Ok(credentials)
             })
             .await
@@ -372,7 +376,10 @@ impl ClaudeProvider {
 impl Provider for ClaudeProvider {
     async fn refresh_credentials(&self, provider_id: &str) -> Result<(), ProxyError> {
         let timer = self.metrics.time_stage(Stage::MaintenanceCredentialLock);
-        let locked = self.store.try_lock_claude_credentials(provider_id).await;
+        let locked = self
+            .store
+            .try_lock_credentials(provider_id, ProviderKind::Claude)
+            .await;
         drop(timer);
         let Some((transaction, credentials)) = locked? else {
             return Ok(());
@@ -415,11 +422,12 @@ impl Provider for ClaudeProvider {
         }
         let credentials = self.credentials(provider_id, None, &cancellation).await?;
         let login_generation = credentials.login_generation;
-        let mut access_token = credentials.credentials["claudeAiOauth"]["accessToken"]
-            .as_str()
+        let mut access_token = credentials
+            .access_token
             .filter(|token| !token.is_empty())
-            .ok_or_else(|| ProxyError::new(ErrorKind::UpstreamAuth, "Claude access token missing"))?
-            .to_owned();
+            .ok_or_else(|| {
+                ProxyError::new(ErrorKind::UpstreamAuth, "Claude access token missing")
+            })?;
         let work = tempfile::tempdir().map_err(|_| {
             ProxyError::new(
                 ErrorKind::Unavailable,
@@ -433,14 +441,9 @@ impl Provider for ClaudeProvider {
                 "Cannot prepare Claude authentication",
             )
         })?;
-        let mut auth_config =
-            json!({"hasCompletedOnboarding":credentials.has_completed_onboarding});
-        if let Some(account) = &credentials.oauth_account {
-            auth_config["oauthAccount"] = account.clone();
-        }
-        if let Some(user_id) = &credentials.user_id {
-            auth_config["userID"] = json!(user_id);
-        }
+        let auth_config = credentials.config.ok_or_else(|| {
+            ProxyError::new(ErrorKind::UpstreamAuth, "Claude configuration missing")
+        })?;
         std::fs::write(config_dir.join(".claude.json"), auth_config.to_string()).map_err(|_| {
             ProxyError::new(
                 ErrorKind::Unavailable,
@@ -587,7 +590,10 @@ impl Provider for ClaudeProvider {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let oauth = &credentials.credentials["claudeAiOauth"];
+        let metadata = credentials.metadata.ok_or_else(|| {
+            ProxyError::new(ErrorKind::UpstreamAuth, "Claude OAuth credentials missing")
+        })?;
+        let oauth = &metadata["claudeAiOauth"];
         if let Some(scopes) = oauth["scopes"].as_array() {
             let scopes = scopes
                 .iter()
@@ -677,12 +683,12 @@ impl Provider for ClaudeProvider {
                     }
                     Some("control_request") if message["request"]["subtype"] == "oauth_token_refresh" => {
                         let refreshed = provider.credentials(&callback_id, Some((&access_token, login_generation)), &callback_cancellation).await?;
-                        let replacement = refreshed.credentials["claudeAiOauth"]["accessToken"].as_str()
+                        let replacement = refreshed.access_token
                             .filter(|token| !token.is_empty())
                             .ok_or_else(|| ProxyError::new(ErrorKind::UpstreamAuth, "Claude access token missing"))?;
                         write_message(stdin.as_mut().ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Unexpected Claude refresh request"))?,
                             &json!({"type":"control_response","response":{"subtype":"success","request_id":message["request_id"],"response":{"accessToken":replacement}}})).await?;
-                        access_token = replacement.to_owned();
+                        access_token = replacement;
                     }
                     Some("control_request") => {
                         let request = &message["request"];

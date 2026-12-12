@@ -1,10 +1,12 @@
+mod common;
+
 use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
 use llmproxy::{
     core::{
         ContentPart, ErrorKind, FinishReason, FunctionDefinition, InferenceRequest, Message,
-        Provider, ProviderEvent, Role, Tool, ToolCall, ToolChoice, WebSearchStatus,
+        Provider, ProviderEvent, ProviderKind, Role, Tool, ToolCall, ToolChoice, WebSearchStatus,
     },
     providers::claude::{ClaudeAuth, ClaudeProvider},
     store::PgStore,
@@ -152,33 +154,22 @@ async fn auth_database() -> sqlx::PgPool {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO claude_credentials(provider_id,credentials,oauth_account,user_id) VALUES ('claude-main',$1,$2,'fixture-user')")
-        .bind(json!({"claudeAiOauth":{"accessToken":"fixture-access","refreshToken":"fixture-refresh","scopes":["user:inference"],"subscriptionType":"max","rateLimitTier":"fixture-tier"}})).bind(json!({"accountUuid":"fixture-account"})).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO provider_credentials(provider_id,access_token,refresh_token,metadata,config) VALUES ('claude-main','fixture-access','fixture-refresh',$1,$2)")
+        .bind(json!({"claudeAiOauth":{"scopes":["user:inference"],"subscriptionType":"max","rateLimitTier":"fixture-tier"}}))
+        .bind(json!({"oauthAccount":{"accountUuid":"fixture-account"},"userID":"fixture-user","hasCompletedOnboarding":true})).execute(&pool).await.unwrap();
     pool
 }
 
 async fn complete_browser_login(pool: &sqlx::PgPool, token_endpoint: &str) {
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
-    use llmproxy::management::{ManagementState, oauth::OAuthManager, router};
+    use llmproxy::management::{ManagementJwt, ManagementState, oauth::OAuthManager, router};
     use llmproxy::providers::codex::CodexAuth;
-    use sha2::{Digest, Sha256};
     use tower::ServiceExt;
 
-    let session = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
-    sqlx::query(
-        "UPDATE accounts SET email='claude@example.test',password_hash='unused-fixture-hash'",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO management_sessions(id,account_id,token_hash,expires_at) SELECT $1,account_id,$2,now()+interval '1 hour' FROM provider_instances WHERE id='claude-main'")
-        .bind(uuid::Uuid::new_v4()).bind(Sha256::digest(session.as_bytes()).as_slice())
-        .execute(pool).await.unwrap();
+    let account_id = sqlx::query_scalar("UPDATE accounts SET email='claude@example.test',password_hash='unused-fixture-hash' RETURNING id")
+        .fetch_one(pool).await.unwrap();
+    let token = common::management_token(account_id, common::JWT_SECRET);
     let store = PgStore::new(pool.clone());
     let client = reqwest::Client::new();
     let manager = Arc::new(OAuthManager::new(
@@ -186,12 +177,20 @@ async fn complete_browser_login(pool: &sqlx::PgPool, token_endpoint: &str) {
         CodexAuth::new(client.clone(), "http://127.0.0.1:1".into()),
         ClaudeAuth::new(client, token_endpoint.into()),
     ));
-    let app = router(ManagementState::new(store, manager.clone(), false), None);
+    let app = router(
+        ManagementState::new(
+            store,
+            manager.clone(),
+            false,
+            ManagementJwt::new(common::JWT_SECRET).unwrap(),
+        ),
+        None,
+    );
     let response = app
         .clone()
         .oneshot(
             Request::post("/management/providers/claude-main/logins")
-                .header("cookie", format!("llmproxy_session={session}"))
+                .header("cookie", format!("llmproxy_session={token}"))
                 .header("X-LLMProxy-Management", "1")
                 .header("content-type", "application/json")
                 .body(Body::from("{}"))
@@ -215,7 +214,7 @@ async fn complete_browser_login(pool: &sqlx::PgPool, token_endpoint: &str) {
                 "/management/providers/claude-main/logins/{}/complete",
                 login["id"].as_str().unwrap()
             ))
-            .header("cookie", format!("llmproxy_session={session}"))
+            .header("cookie", format!("llmproxy_session={token}"))
             .header("X-LLMProxy-Management", "1")
             .header("content-type", "application/json")
             .body(Body::from(
@@ -287,7 +286,7 @@ async fn subprocess_requires_successful_result_and_exit() {
     ] {
         let (_dir, provider, pool) = fixture().await;
         let original_timestamp: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-            "SELECT updated_at FROM claude_credentials WHERE provider_id='claude-main'",
+            "SELECT updated_at FROM provider_credentials WHERE provider_id='claude-main'",
         )
         .fetch_one(&pool)
         .await
@@ -343,7 +342,7 @@ async fn subprocess_requires_successful_result_and_exit() {
             assert!(!failed);
             assert_eq!(usage, Some((6, 4)));
             let after: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-                "SELECT updated_at FROM claude_credentials WHERE provider_id='claude-main'",
+                "SELECT updated_at FROM provider_credentials WHERE provider_id='claude-main'",
             )
             .fetch_one(&pool)
             .await
@@ -457,18 +456,15 @@ async fn parallel_function_handoff_preserves_calls_and_cumulative_search_usage()
     assert!(!dir.path().join("unexpected-tool-response").exists());
     assert_process_terminated(dir.path()).await;
     let saved = PgStore::new(pool.clone())
-        .claude_credentials("claude-main")
+        .credentials("claude-main", ProviderKind::Claude)
         .await
         .unwrap();
+    assert_eq!(saved.access_token.as_deref(), Some("fixture-access"));
     assert_eq!(
-        saved.credentials["claudeAiOauth"]["accessToken"],
-        "fixture-access"
-    );
-    assert_eq!(
-        saved.oauth_account.unwrap()["accountUuid"],
+        saved.config.as_ref().unwrap()["oauthAccount"]["accountUuid"],
         "fixture-account"
     );
-    assert_eq!(saved.user_id.as_deref(), Some("fixture-user"));
+    assert_eq!(saved.config.unwrap()["userID"], "fixture-user");
 }
 
 #[tokio::test]
@@ -563,13 +559,10 @@ async fn cancellation_and_dropped_stream_terminate_the_subprocess() {
         provider.shutdown().await;
         assert_process_terminated(dir.path()).await;
         let saved = PgStore::new(pool.clone())
-            .claude_credentials("claude-main")
+            .credentials("claude-main", ProviderKind::Claude)
             .await
             .unwrap();
-        assert_eq!(
-            saved.credentials["claudeAiOauth"]["accessToken"],
-            "fixture-access"
-        );
+        assert_eq!(saved.access_token.as_deref(), Some("fixture-access"));
         if mode != "never-polled" {
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT count(*) FROM provider_quota")
@@ -656,17 +649,19 @@ async fn actual_cli_roundtrips_parallel_calls_against_a_local_messages_api() {
     std::fs::write(&wrapper,format!("#!/usr/bin/env python3\nimport os,sys\nos.environ['ANTHROPIC_BASE_URL']='http://{address}'\nos.execv({executable_json},[{executable_json}]+sys.argv[1:])\n")).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let pool = auth_database().await;
-    sqlx::query("DELETE FROM claude_credentials WHERE provider_id='claude-main'")
+    sqlx::query("DELETE FROM provider_credentials WHERE provider_id='claude-main'")
         .execute(&pool)
         .await
         .unwrap();
     complete_browser_login(&pool, &format!("http://{address}/oauth/token")).await;
     let login = PgStore::new(pool.clone())
-        .claude_credentials("claude-main")
+        .credentials("claude-main", ProviderKind::Claude)
         .await
         .unwrap();
-    assert!(login.oauth_account.is_none());
-    assert!(login.user_id.is_none());
+    assert_eq!(
+        login.config.unwrap(),
+        json!({"hasCompletedOnboarding":true})
+    );
     assert_eq!(login.login_generation, 1);
     let provider = ClaudeProvider::new(
         wrapper,
@@ -797,16 +792,13 @@ async fn actual_cli_roundtrips_parallel_calls_against_a_local_messages_api() {
         }
     }
     assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let persisted: Value = sqlx::query_scalar(
-        "SELECT credentials FROM claude_credentials WHERE provider_id='claude-main'",
+    let persisted: String = sqlx::query_scalar(
+        "SELECT refresh_token FROM provider_credentials WHERE provider_id='claude-main'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(
-        persisted["claudeAiOauth"]["refreshToken"],
-        "official-rotated"
-    );
+    assert_eq!(persisted, "official-rotated");
     server.abort();
 }
 
@@ -857,7 +849,10 @@ async fn concurrent_calls_share_credentials_and_persist_quota_independently() {
     .await
     .unwrap();
     let store = PgStore::new(pool.clone());
-    let (held, _) = store.lock_claude_credentials("claude-main").await.unwrap();
+    let (held, _) = store
+        .lock_credentials("claude-main", ProviderKind::Claude)
+        .await
+        .unwrap();
     let mut unlocked = tokio::time::timeout(
         Duration::from_secs(1),
         second_provider.infer("claude-main", request("success"), CancellationToken::new()),
@@ -870,15 +865,12 @@ async fn concurrent_calls_share_credentials_and_persist_quota_independently() {
     }
     held.commit().await.unwrap();
     let saved = PgStore::new(pool.clone())
-        .claude_credentials("claude-main")
+        .credentials("claude-main", ProviderKind::Claude)
         .await
         .unwrap();
+    assert_eq!(saved.access_token.as_deref(), Some("fixture-access"));
     assert_eq!(
-        saved.credentials["claudeAiOauth"]["accessToken"],
-        "fixture-access"
-    );
-    assert_eq!(
-        saved.oauth_account.unwrap()["accountUuid"],
+        saved.config.as_ref().unwrap()["oauthAccount"]["accountUuid"],
         "fixture-account"
     );
     let capture: Value =
@@ -909,14 +901,14 @@ async fn concurrent_calls_share_credentials_and_persist_quota_independently() {
         }
     }
     assert!(quota_failed);
-    let rotated: Value = sqlx::query_scalar(
-        "SELECT credentials FROM claude_credentials WHERE provider_id='claude-main'",
+    let rotated: String = sqlx::query_scalar(
+        "SELECT access_token FROM provider_credentials WHERE provider_id='claude-main'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(
-        rotated["claudeAiOauth"]["accessToken"], "fixture-access",
+        rotated, "fixture-access",
         "quota failure must not change host-owned credentials"
     );
     sqlx::raw_sql(
@@ -979,8 +971,9 @@ async fn idle_oauth_refresh_preserves_credentials_and_coordinates_replicas() {
         ClaudeAuth::new(reqwest::Client::new(), endpoint),
         Arc::new(llmproxy::metrics::Metrics::default()),
     );
-    let imported = json!({"otherCredential":{"retain":true},"claudeAiOauth":{"accessToken":"old-access","refreshToken":"old-refresh","expiresAt":0,"refreshTokenExpiresAt":123456,"clientId":"custom-client","scopes":["user:inference","custom:scope"],"subscriptionType":"max","unknown":{"retain":true}}});
-    sqlx::query("UPDATE claude_credentials SET credentials=$1 WHERE provider_id='claude-main'")
+    let imported = json!({"otherCredential":{"retain":true},"claudeAiOauth":{"refreshTokenExpiresAt":123456,"clientId":"custom-client","scopes":["user:inference","custom:scope"],"subscriptionType":"max","unknown":{"retain":true}}});
+    let reset = "UPDATE provider_credentials SET access_token='old-access',refresh_token='old-refresh',expires_at='epoch',metadata=$1 WHERE provider_id='claude-main'";
+    sqlx::query(reset)
         .bind(&imported)
         .execute(&pool)
         .await
@@ -997,36 +990,32 @@ async fn idle_oauth_refresh_preserves_credentials_and_coordinates_replicas() {
         calls.lock().unwrap()[0]["scope"],
         "user:inference custom:scope"
     );
-    let updated: Value = sqlx::query_scalar(
-        "SELECT credentials FROM claude_credentials WHERE provider_id='claude-main'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let store = PgStore::new(pool.clone());
+    let saved = store
+        .credentials("claude-main", ProviderKind::Claude)
+        .await
+        .unwrap();
+    assert_eq!(saved.refresh_token.as_deref(), Some("rotated"));
+    assert!(saved.expires_at.unwrap() > chrono::Utc::now());
+    let updated = saved.metadata.unwrap();
     assert_eq!(updated["otherCredential"], imported["otherCredential"]);
     assert_eq!(
         updated["claudeAiOauth"]["unknown"],
         imported["claudeAiOauth"]["unknown"]
     );
     assert_eq!(updated["claudeAiOauth"]["subscriptionType"], "max");
-    assert_eq!(updated["claudeAiOauth"]["refreshToken"], "rotated");
-    assert!(
-        updated["claudeAiOauth"]["expiresAt"].as_i64().unwrap()
-            > chrono::Utc::now().timestamp_millis()
-    );
     first.refresh_credentials("claude-main").await.unwrap();
     assert_eq!(calls.lock().unwrap().len(), 1);
 
     mode.store(1, Ordering::SeqCst);
-    sqlx::query("UPDATE claude_credentials SET credentials=jsonb_set(credentials,'{claudeAiOauth,expiresAt}','null'),updated_at=now()-interval '2 hours' WHERE provider_id='claude-main'").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE provider_credentials SET expires_at=NULL,updated_at=now()-interval '2 hours' WHERE provider_id='claude-main'").execute(&pool).await.unwrap();
     first.refresh_credentials("claude-main").await.unwrap();
-    let refreshed: Value = sqlx::query_scalar(
-        "SELECT credentials FROM claude_credentials WHERE provider_id='claude-main'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(refreshed["claudeAiOauth"]["refreshToken"], "rotated");
+    let saved = store
+        .credentials("claude-main", ProviderKind::Claude)
+        .await
+        .unwrap();
+    assert_eq!(saved.refresh_token.as_deref(), Some("rotated"));
+    let refreshed = saved.metadata.unwrap();
     assert_eq!(
         refreshed["claudeAiOauth"]["refreshTokenExpiresAt"],
         updated["claudeAiOauth"]["refreshTokenExpiresAt"]
@@ -1039,7 +1028,7 @@ async fn idle_oauth_refresh_preserves_credentials_and_coordinates_replicas() {
 
     for failure in 2..=5 {
         mode.store(failure, Ordering::SeqCst);
-        sqlx::query("UPDATE claude_credentials SET credentials=$1 WHERE provider_id='claude-main'")
+        sqlx::query(reset)
             .bind(&imported)
             .execute(&pool)
             .await
@@ -1050,18 +1039,19 @@ async fn idle_oauth_refresh_preserves_credentials_and_coordinates_replicas() {
             .expect_err("invalid refresh must fail");
         assert!(matches!(error.kind, ErrorKind::UpstreamAuth));
         assert!(!error.message.contains("SECRET"));
-        let retained: Value = sqlx::query_scalar(
-            "SELECT credentials FROM claude_credentials WHERE provider_id='claude-main'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(retained, imported);
+        let retained = store
+            .credentials("claude-main", ProviderKind::Claude)
+            .await
+            .unwrap();
+        assert_eq!(retained.access_token.as_deref(), Some("old-access"));
+        assert_eq!(retained.refresh_token.as_deref(), Some("old-refresh"));
+        assert_eq!(retained.expires_at.unwrap(), chrono::DateTime::UNIX_EPOCH);
+        assert_eq!(retained.metadata.unwrap(), imported);
     }
     mode.store(1, Ordering::SeqCst);
     first.refresh_credentials("claude-main").await.unwrap();
-    sqlx::query("UPDATE claude_credentials SET credentials=$1 WHERE provider_id='claude-main'")
-        .bind(json!({"claudeAiOauth":{"accessToken":"old","refreshToken":"default-refresh","expiresAt":0}})).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE provider_credentials SET access_token='old',refresh_token='default-refresh',expires_at='epoch',metadata=$1 WHERE provider_id='claude-main'")
+        .bind(json!({"claudeAiOauth":{}})).execute(&pool).await.unwrap();
     first.refresh_credentials("claude-main").await.unwrap();
     let default_call = calls.lock().unwrap().last().unwrap().clone();
     assert_eq!(
@@ -1073,8 +1063,10 @@ async fn idle_oauth_refresh_preserves_credentials_and_coordinates_replicas() {
         "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins"
     );
     let successful_calls = calls.lock().unwrap().len();
-    let store = PgStore::new(pool.clone());
-    let (lock, _) = store.lock_claude_credentials("claude-main").await.unwrap();
+    let (lock, _) = store
+        .lock_credentials("claude-main", ProviderKind::Claude)
+        .await
+        .unwrap();
     tokio::time::timeout(
         Duration::from_secs(1),
         second.refresh_credentials("claude-main"),
@@ -1083,7 +1075,7 @@ async fn idle_oauth_refresh_preserves_credentials_and_coordinates_replicas() {
     .unwrap()
     .unwrap();
     lock.rollback().await.unwrap();
-    sqlx::query("UPDATE claude_credentials SET credentials=$1 WHERE provider_id='claude-main'")
+    sqlx::query(reset)
         .bind(&imported)
         .execute(&pool)
         .await
@@ -1097,12 +1089,12 @@ async fn idle_oauth_refresh_preserves_credentials_and_coordinates_replicas() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE claude_credentials SET credentials='{}'")
+    sqlx::query("UPDATE provider_credentials SET refresh_token=NULL")
         .execute(&pool)
         .await
         .unwrap();
     first.refresh_credentials("claude-main").await.unwrap();
-    sqlx::query("DELETE FROM claude_credentials WHERE provider_id='claude-main'")
+    sqlx::query("DELETE FROM provider_credentials WHERE provider_id='claude-main'")
         .execute(&pool)
         .await
         .unwrap();
@@ -1215,8 +1207,11 @@ async fn oauth_callbacks_coordinate_replicas_and_persist_after_cancellation() {
     })
     .await
     .unwrap();
-    sqlx::query("UPDATE claude_credentials SET credentials=jsonb_set(credentials,'{claudeAiOauth,accessToken}',$1) WHERE provider_id='claude-main'")
-        .bind(json!("newer-from-another-replica")).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE provider_credentials SET access_token=$1 WHERE provider_id='claude-main'")
+        .bind("newer-from-another-replica")
+        .execute(&pool)
+        .await
+        .unwrap();
     std::fs::write(directory.path().join("auth-release"), "ready").unwrap();
     while let Some(event) = delayed.next().await {
         event.unwrap();
@@ -1239,7 +1234,7 @@ async fn oauth_callbacks_coordinate_replicas_and_persist_after_cancellation() {
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     started.acquire_many(2).await.unwrap().forget();
 
-    sqlx::raw_sql("CREATE FUNCTION reject_auth_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture rejection'; END $$; CREATE TRIGGER reject_auth_update BEFORE UPDATE ON claude_credentials FOR EACH ROW EXECUTE FUNCTION reject_auth_update();")
+    sqlx::raw_sql("CREATE FUNCTION reject_auth_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture rejection'; END $$; CREATE TRIGGER reject_auth_update BEFORE UPDATE ON provider_credentials FOR EACH ROW EXECUTE FUNCTION reject_auth_update();")
         .execute(&pool).await.unwrap();
     release.add_permits(1);
     let mut failure = first
@@ -1254,12 +1249,16 @@ async fn oauth_callbacks_coordinate_replicas_and_persist_after_cancellation() {
     assert!(matches!(error.kind, ErrorKind::Persistence));
     assert!(failure.next().await.is_none());
     started.acquire().await.unwrap().forget();
-    sqlx::raw_sql("DROP TRIGGER reject_auth_update ON claude_credentials; DROP FUNCTION reject_auth_update();")
+    sqlx::raw_sql("DROP TRIGGER reject_auth_update ON provider_credentials; DROP FUNCTION reject_auth_update();")
         .execute(&pool).await.unwrap();
 
     // Due request preparation and maintenance use the same refresh owner.
-    sqlx::query("UPDATE claude_credentials SET credentials=jsonb_set(credentials,'{claudeAiOauth,expiresAt}','0') WHERE provider_id='claude-main'")
-        .execute(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE provider_credentials SET expires_at='epoch' WHERE provider_id='claude-main'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     release.add_permits(1);
     let (a, b, maintained) = tokio::join!(
         first.infer("claude-main", request("success"), CancellationToken::new()),
@@ -1296,14 +1295,11 @@ async fn oauth_callbacks_coordinate_replicas_and_persist_after_cancellation() {
     let old_pid = std::fs::read_to_string(directory.path().join("pid")).unwrap();
     complete_browser_login(&pool, &url).await;
     let replacement = PgStore::new(pool.clone())
-        .claude_credentials("claude-main")
+        .credentials("claude-main", ProviderKind::Claude)
         .await
         .unwrap();
     assert_eq!(replacement.login_generation, 1);
-    assert_eq!(
-        replacement.credentials["claudeAiOauth"]["accessToken"],
-        "relogin-access"
-    );
+    assert_eq!(replacement.access_token.as_deref(), Some("relogin-access"));
     std::fs::write(directory.path().join("auth-release"), "ready").unwrap();
     let error = old_login.next().await.unwrap().err().unwrap();
     assert!(matches!(error.kind, ErrorKind::UpstreamAuth));
@@ -1333,13 +1329,13 @@ async fn oauth_callbacks_coordinate_replicas_and_persist_after_cancellation() {
     tokio::time::timeout(Duration::from_secs(3), first.shutdown())
         .await
         .unwrap();
-    let persisted: Value = sqlx::query_scalar(
-        "SELECT credentials FROM claude_credentials WHERE provider_id='claude-main'",
+    let persisted: String = sqlx::query_scalar(
+        "SELECT refresh_token FROM provider_credentials WHERE provider_id='claude-main'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(persisted["claudeAiOauth"]["refreshToken"], "rotated-6");
+    assert_eq!(persisted, "rotated-6");
     assert_process_terminated(directory.path()).await;
     second.shutdown().await;
     let rendered = metrics.render().unwrap();

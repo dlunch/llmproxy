@@ -15,8 +15,8 @@ use uuid::Uuid;
 pub use crate::store::{ProviderState, QuotaWindow};
 use crate::{
     core::{
-        Credential, ErrorKind, EventStream, ImageRequest, InferenceRequest, Principal, Provider,
-        ProviderEvent, ProviderKind, ProxyError, RoutingContext, RoutingStrategy, Usage,
+        ErrorKind, EventStream, ImageRequest, InferenceRequest, Principal, Provider, ProviderEvent,
+        ProviderKind, ProxyError, RoutingContext, RoutingStrategy, Usage,
     },
     metrics::{Metrics, Stage},
     store::{NewRequest, PgStore},
@@ -224,17 +224,12 @@ impl Gateway {
         let created_at = Utc::now();
         let request_id = Uuid::new_v4();
         let deadline = tokio::time::Instant::now() + self.timeout;
-        let (token_id, ip_range_id, client_ip) = match principal.credential {
-            Credential::ApiToken(id) => (Some(id), None, None),
-            Credential::AllowedIp { range_id, address } => (None, Some(range_id), Some(address)),
-        };
+        let token_id = principal.token_id;
         self.store
             .begin_request(NewRequest {
                 id: request_id,
                 account_id: principal.account_id,
                 token_id,
-                ip_range_id,
-                client_ip,
                 requested_model: model,
                 provider_id: &route.provider_id,
                 upstream_model: &route.upstream_model,

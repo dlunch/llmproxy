@@ -3,13 +3,13 @@ use argon2::{
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use axum::{
-    Extension, Json,
-    extract::{Request, State, rejection::JsonRejection},
-    http::{HeaderValue, Method, StatusCode, header},
+    Json,
+    extract::{FromRequestParts, Request, State, rejection::JsonRejection},
+    http::{HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use chrono::{Duration, Utc};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -17,7 +17,7 @@ use uuid::Uuid;
 use super::{ManagementState, read_json};
 use crate::{
     core::{ErrorKind, ProxyError},
-    store::management::{ManagedAccount, ManagementSession},
+    store::management::ManagedAccount,
 };
 
 #[derive(Deserialize)]
@@ -39,8 +39,37 @@ pub(super) struct LoginRequest {
 #[derive(Serialize)]
 struct LoginResponse {
     account: ManagedAccount,
-    expires_at: chrono::DateTime<Utc>,
 }
+
+pub struct ManagementJwt {
+    encoding: EncodingKey,
+    decoding: DecodingKey,
+    validation: Validation,
+}
+
+impl ManagementJwt {
+    pub fn new(secret: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
+        if secret.len() < 32 {
+            return Err("MANAGEMENT_JWT_SECRET must contain at least 32 bytes for HS256".into());
+        }
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.set_required_spec_claims(&["sub"]);
+        validation.validate_exp = false;
+        Ok(Self {
+            encoding: EncodingKey::from_secret(secret)?,
+            decoding: DecodingKey::from_secret(secret)?,
+            validation,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Claims {
+    sub: Uuid,
+    login_generation: i64,
+}
+
+pub(super) struct AccountId(pub Uuid);
 
 fn credentials(email: &str, password: &str) -> Result<String, ProxyError> {
     let email = email.trim().to_ascii_lowercase();
@@ -90,40 +119,38 @@ pub(super) async fn management_headers(request: Request, next: Next) -> Response
     response
 }
 
-pub(super) async fn session(
-    State(state): State<ManagementState>,
-    mut request: Request,
-    next: Next,
-) -> Result<Response, ProxyError> {
-    let mut token = None;
-    for value in request.headers().get_all(header::COOKIE) {
-        let value = value
-            .to_str()
-            .map_err(|_| ProxyError::new(ErrorKind::Unauthorized, "Invalid management session"))?;
-        for item in value.split(';') {
-            if let Some(("llmproxy_session", value)) = item.trim().split_once('=') {
-                if token.is_some()
-                    || value.len() != 64
-                    || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
-                {
-                    return Err(ProxyError::new(
-                        ErrorKind::Unauthorized,
-                        "Invalid management session",
-                    ));
+impl FromRequestParts<ManagementState> for AccountId {
+    type Rejection = ProxyError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ManagementState,
+    ) -> Result<Self, ProxyError> {
+        let invalid = || ProxyError::new(ErrorKind::Unauthorized, "Invalid management login");
+        let mut token = None;
+        for value in parts.headers.get_all(header::COOKIE) {
+            let value = value.to_str().map_err(|_| invalid())?;
+            for item in value.split(';') {
+                let Some(value) = item.trim().strip_prefix("llmproxy_session=") else {
+                    continue;
+                };
+                if token.replace(value).is_some() {
+                    return Err(invalid());
                 }
-                token = Some(value);
             }
         }
+        let token = token
+            .ok_or_else(|| ProxyError::new(ErrorKind::Unauthorized, "Management login required"))?;
+        let jwt = &state.jwt;
+        let claims = decode::<Claims>(token, &jwt.decoding, &jwt.validation)
+            .map_err(|_| invalid())?
+            .claims;
+        state
+            .store
+            .check_management_login(claims.sub, claims.login_generation)
+            .await?;
+        Ok(Self(claims.sub))
     }
-    let token = token
-        .ok_or_else(|| ProxyError::new(ErrorKind::Unauthorized, "Management login required"))?;
-    let session = state
-        .store
-        .authenticate_management_session(&Sha256::digest(token.as_bytes()))
-        .await?
-        .ok_or_else(|| ProxyError::new(ErrorKind::Unauthorized, "Invalid management session"))?;
-    request.extensions_mut().insert(session);
-    Ok(next.run(request).await)
 }
 
 pub(super) async fn signup(
@@ -184,49 +211,46 @@ pub(super) async fn login(
     let body = read_json(body)?;
     let email = credentials(&body.email, &body.password)?;
     let account = state.store.password_account(&email).await?;
-    let id = account.as_ref().map(|account| account.id);
     let permit = state
         .password_jobs
         .clone()
         .try_acquire_owned()
         .map_err(|_| ProxyError::new(ErrorKind::Unavailable, "Password authentication is busy"))?;
     let password = body.password;
-    let valid = tokio::task::spawn_blocking(move || -> Result<bool, ProxyError> {
+    let verified = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let argon2 = Argon2::default();
-        if let Some(account) = account {
-            let hash = PasswordHash::new(&account.password_hash).map_err(|_| {
-                ProxyError::new(ErrorKind::Persistence, "Invalid stored password hash")
-            })?;
-            Ok(argon2.verify_password(password.as_bytes(), &hash).is_ok())
-        } else {
+        let Some(account) = account else {
             // Missing accounts still perform the same bounded password work.
             argon2
                 .hash_password(password.as_bytes())
                 .map_err(|_| ProxyError::new(ErrorKind::Unavailable, "Cannot verify password"))?;
-            Ok(false)
-        }
+            return Ok::<_, ProxyError>(None);
+        };
+        let hash = PasswordHash::new(&account.password_hash)
+            .map_err(|_| ProxyError::new(ErrorKind::Persistence, "Invalid stored password hash"))?;
+        Ok(argon2
+            .verify_password(password.as_bytes(), &hash)
+            .is_ok()
+            .then_some(account))
     })
     .await
-    .map_err(|_| ProxyError::new(ErrorKind::Unavailable, "Password worker failed"))??;
-    let id = id
-        .filter(|_| valid)
-        .ok_or_else(|| ProxyError::new(ErrorKind::Unauthorized, "Invalid email or password"))?;
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let expires_at = Utc::now() + Duration::hours(24);
-    let account = state
-        .store
-        .create_management_session(id, &Sha256::digest(token.as_bytes()), expires_at)
-        .await?;
+    .map_err(|_| ProxyError::new(ErrorKind::Unavailable, "Password worker failed"))??
+    .ok_or_else(|| ProxyError::new(ErrorKind::Unauthorized, "Invalid email or password"))?;
+    let claims = Claims {
+        sub: verified.account.id,
+        login_generation: verified.login_generation,
+    };
+    let token = encode(&Header::new(Algorithm::HS256), &claims, &state.jwt.encoding)
+        .map_err(|_| ProxyError::new(ErrorKind::Unavailable, "Cannot sign management token"))?;
     let cookie = format!(
-        "llmproxy_session={token}; Path=/management; HttpOnly; SameSite=Strict; Max-Age=86400{}",
+        "llmproxy_session={token}; Path=/management; HttpOnly; SameSite=Strict; Max-Age=34560000{}",
         if state.cookie_secure { "; Secure" } else { "" }
     );
     Ok((
         [(header::SET_COOKIE, cookie)],
         Json(LoginResponse {
-            account,
-            expires_at,
+            account: verified.account,
         }),
     )
         .into_response())
@@ -234,9 +258,9 @@ pub(super) async fn login(
 
 pub(super) async fn logout(
     State(state): State<ManagementState>,
-    Extension(session): Extension<ManagementSession>,
+    AccountId(account_id): AccountId,
 ) -> Result<Response, ProxyError> {
-    state.store.revoke_management_session(&session).await?;
+    state.store.revoke_management_logins(account_id).await?;
     let cookie = format!(
         "llmproxy_session=; Path=/management; HttpOnly; SameSite=Strict; Max-Age=0{}",
         if state.cookie_secure { "; Secure" } else { "" }

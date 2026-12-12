@@ -1,11 +1,11 @@
-use std::{collections::HashMap, net::SocketAddr, process::ExitCode, sync::Arc, time::Duration};
+use std::{collections::HashMap, process::ExitCode, sync::Arc, time::Duration};
 
 use llmproxy::{
     api::{ApiState, router},
     config::Config,
     core::{Provider, ProviderKind},
     gateway::{ConfiguredPolicy, Gateway},
-    management::{ManagementState, oauth::OAuthManager},
+    management::{ManagementJwt, ManagementState, oauth::OAuthManager},
     metrics::Metrics,
     providers::{
         anthropic::AnthropicProvider,
@@ -46,6 +46,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::var_os("LLMPROXY_CONFIG").unwrap_or_else(|| "config.toml".into());
     let config: Config = toml::from_str(&std::fs::read_to_string(path)?)?;
     config.validate()?;
+    let jwt = ManagementJwt::new(
+        std::env::var("MANAGEMENT_JWT_SECRET")
+            .map_err(|_| "MANAGEMENT_JWT_SECRET is required")?
+            .as_bytes(),
+    )?;
     let database_url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
     let pool = PgPoolOptions::new()
         .max_connections(16)
@@ -118,7 +123,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         metrics,
     })
     .merge(llmproxy::management::router(
-        ManagementState::new(store.clone(), oauth.clone(), config.cookie_secure),
+        ManagementState::new(store.clone(), oauth.clone(), config.cookie_secure, jwt),
         config
             .dashboard_origin
             .as_deref()
@@ -142,33 +147,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "Request reconciliation failed"
                 );
             }
-            if let Err(error) = store.cleanup_expired_sessions().await {
-                tracing::error!(error_kind = error.kind.as_str(), "Session cleanup failed");
+            if let Err(error) = store.cleanup_expired_provider_logins().await {
+                tracing::error!(
+                    error_kind = error.kind.as_str(),
+                    "Provider login cleanup failed"
+                );
             }
         }
     });
     let shutdown_maintenance = maintenance_stop.clone();
     tracing::info!(listen=%config.listen, "LLM proxy started");
-    let result = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        #[cfg(unix)]
-        {
-            let mut terminate =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("SIGTERM handler");
-            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-        shutdown_maintenance.cancel();
-        tracing::info!("LLM proxy shutting down");
-    })
-    .await;
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            #[cfg(unix)]
+            {
+                let mut terminate =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("SIGTERM handler");
+                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+            shutdown_maintenance.cancel();
+            tracing::info!("LLM proxy shutting down");
+        })
+        .await;
     maintenance_stop.cancel();
     let maintenance_result = maintenance.await;
     oauth.shutdown().await;

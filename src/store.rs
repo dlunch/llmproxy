@@ -6,8 +6,7 @@ pub mod management;
 pub(crate) mod oauth;
 
 use crate::core::{
-    AccountUsage, Credential, ErrorKind, Principal, ProviderKind, ProxyError, Route,
-    RoutingContext, Usage,
+    AccountUsage, ErrorKind, Principal, ProviderKind, ProxyError, Route, RoutingContext, Usage,
 };
 
 #[derive(Clone)]
@@ -16,23 +15,25 @@ pub struct PgStore {
 }
 
 #[derive(sqlx::FromRow)]
-pub struct CodexCredentials {
-    pub access_token: String,
-    pub refresh_token: String,
-    pub account_id: String,
+pub struct ProviderCredentials {
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
+    pub account_id: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
+    pub metadata: Option<serde_json::Value>,
+    pub config: Option<serde_json::Value>,
     pub updated_at: DateTime<Utc>,
+    #[sqlx(default)]
     pub login_generation: i64,
 }
 
-#[derive(sqlx::FromRow)]
-pub struct ClaudeCredentials {
-    pub credentials: serde_json::Value,
-    pub oauth_account: Option<serde_json::Value>,
-    pub user_id: Option<String>,
-    pub has_completed_onboarding: bool,
-    pub updated_at: DateTime<Utc>,
-    pub login_generation: i64,
+fn missing_credentials(kind: ProviderKind) -> ProxyError {
+    let message = match kind {
+        ProviderKind::Codex => "Codex credentials unavailable",
+        ProviderKind::Claude => "Claude subscription credentials are not configured",
+        ProviderKind::Anthropic => "Anthropic API key is not configured",
+    };
+    ProxyError::new(ErrorKind::UpstreamAuth, message)
 }
 
 pub struct QuotaWindow {
@@ -51,9 +52,7 @@ pub struct ProviderState {
 pub struct NewRequest<'a> {
     pub id: Uuid,
     pub account_id: Uuid,
-    pub token_id: Option<Uuid>,
-    pub ip_range_id: Option<Uuid>,
-    pub client_ip: Option<std::net::IpAddr>,
+    pub token_id: Uuid,
     pub requested_model: &'a str,
     pub provider_id: &'a str,
     pub upstream_model: &'a str,
@@ -80,31 +79,15 @@ impl PgStore {
     }
 
     pub async fn authenticate_token(&self, digest: &[u8]) -> Result<Option<Principal>, ProxyError> {
-        let row: Option<(Uuid, Uuid)> = sqlx::query_as("SELECT t.id,t.account_id FROM api_tokens t JOIN accounts a ON a.id=t.account_id WHERE t.token_hash=$1 AND t.revoked_at IS NULL AND a.enabled")
-            .bind(digest).fetch_optional(&self.pool).await?;
-        Ok(row.map(|(id, account_id)| Principal {
-            account_id,
-            credential: Credential::ApiToken(id),
-        }))
-    }
-
-    pub async fn authenticate_ip(
-        &self,
-        address: std::net::IpAddr,
-    ) -> Result<Option<Principal>, ProxyError> {
-        let row: Option<(Uuid, Uuid)> = sqlx::query_as("SELECT r.id,r.account_id FROM account_ip_ranges r JOIN accounts a ON a.id=r.account_id WHERE a.enabled AND r.network >>= $1::inet ORDER BY masklen(r.network) DESC,r.id LIMIT 1")
-            .bind(ipnetwork::IpNetwork::from(address)).fetch_optional(&self.pool).await?;
-        Ok(row.map(|(range_id, account_id)| Principal {
-            account_id,
-            credential: Credential::AllowedIp { range_id, address },
-        }))
+        Ok(sqlx::query_as("SELECT t.id AS token_id,t.account_id FROM api_tokens t JOIN accounts a ON a.id=t.account_id WHERE t.token_hash=$1 AND t.revoked_at IS NULL AND a.enabled")
+            .bind(digest).fetch_optional(&self.pool).await?)
     }
 
     pub async fn begin_request(&self, request: NewRequest<'_>) -> Result<(), ProxyError> {
-        sqlx::query("INSERT INTO requests (id,api_token_id,requested_model,provider_id,upstream_model,started_at,deadline_at,client_ip,account_id,ip_range_id,outcome) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'running')")
+        sqlx::query("INSERT INTO requests (id,api_token_id,requested_model,provider_id,upstream_model,started_at,deadline_at,account_id,outcome) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'running')")
             .bind(request.id).bind(request.token_id).bind(request.requested_model)
             .bind(request.provider_id).bind(request.upstream_model)
-            .bind(request.started_at).bind(request.deadline_at).bind(request.client_ip.map(ipnetwork::IpNetwork::from)).bind(request.account_id).bind(request.ip_range_id).execute(&self.pool).await?;
+            .bind(request.started_at).bind(request.deadline_at).bind(request.account_id).execute(&self.pool).await?;
         Ok(())
     }
 
@@ -213,158 +196,68 @@ impl PgStore {
             .fetch_all(&self.pool).await?)
     }
 
-    pub async fn codex_credentials(
+    pub async fn credentials(
         &self,
         provider_id: &str,
-    ) -> Result<CodexCredentials, ProxyError> {
-        sqlx::query_as("SELECT c.access_token,c.refresh_token,c.account_id,c.expires_at,c.updated_at,p.login_generation FROM provider_credentials c JOIN provider_instances p ON p.id=c.provider_id WHERE c.provider_id=$1")
-            .bind(provider_id).fetch_optional(&self.pool).await?
-            .ok_or_else(|| ProxyError::new(ErrorKind::UpstreamAuth, "Codex credentials unavailable"))
+        kind: ProviderKind,
+    ) -> Result<ProviderCredentials, ProxyError> {
+        sqlx::query_as("SELECT c.*,p.login_generation FROM provider_credentials c JOIN provider_instances p ON p.id=c.provider_id WHERE c.provider_id=$1 AND p.kind=$2")
+            .bind(provider_id).bind(kind).fetch_optional(&self.pool).await?
+            .ok_or_else(|| missing_credentials(kind))
     }
 
-    pub async fn lock_codex_credentials(
+    pub async fn lock_credentials(
         &self,
         provider_id: &str,
-    ) -> Result<(Transaction<'static, Postgres>, CodexCredentials), ProxyError> {
+        kind: ProviderKind,
+    ) -> Result<(Transaction<'static, Postgres>, ProviderCredentials), ProxyError> {
         let mut transaction = self.pool.begin().await?;
-        let row = sqlx::query("SELECT access_token,refresh_token,account_id,expires_at,updated_at FROM provider_credentials WHERE provider_id=$1 FOR UPDATE")
-            .bind(provider_id).fetch_optional(&mut *transaction).await?
-            .ok_or_else(|| ProxyError::new(ErrorKind::UpstreamAuth, "Codex credentials unavailable"))?;
+        let credentials = sqlx::query_as("SELECT c.* FROM provider_credentials c JOIN provider_instances p ON p.id=c.provider_id WHERE c.provider_id=$1 AND p.kind=$2 FOR UPDATE OF c")
+            .bind(provider_id).bind(kind).fetch_optional(&mut *transaction).await?
+            .ok_or_else(|| missing_credentials(kind))?;
+        Self::locked_credentials(transaction, provider_id, credentials).await
+    }
+
+    pub async fn try_lock_credentials(
+        &self,
+        provider_id: &str,
+        kind: ProviderKind,
+    ) -> Result<Option<(Transaction<'static, Postgres>, ProviderCredentials)>, ProxyError> {
+        let mut transaction = self.pool.begin().await?;
+        let credentials = sqlx::query_as("SELECT c.* FROM provider_credentials c JOIN provider_instances p ON p.id=c.provider_id JOIN accounts a ON a.id=p.account_id WHERE c.provider_id=$1 AND p.kind=$2 AND p.enabled AND a.enabled AND c.refresh_token<>'' FOR UPDATE OF c SKIP LOCKED")
+            .bind(provider_id).bind(kind).fetch_optional(&mut *transaction).await?;
+        let Some(credentials) = credentials else {
+            return Ok(None);
+        };
+        Self::locked_credentials(transaction, provider_id, credentials)
+            .await
+            .map(Some)
+    }
+
+    async fn locked_credentials(
+        mut transaction: Transaction<'static, Postgres>,
+        provider_id: &str,
+        mut credentials: ProviderCredentials,
+    ) -> Result<(Transaction<'static, Postgres>, ProviderCredentials), ProxyError> {
         // Read after locking: a joined locking SELECT can mix a new credential with an old generation.
-        let login_generation =
+        credentials.login_generation =
             sqlx::query_scalar("SELECT login_generation FROM provider_instances WHERE id=$1")
                 .bind(provider_id)
                 .fetch_one(&mut *transaction)
                 .await?;
-        let credentials = CodexCredentials {
-            access_token: row.try_get("access_token")?,
-            refresh_token: row.try_get("refresh_token")?,
-            account_id: row.try_get("account_id")?,
-            expires_at: row.try_get("expires_at")?,
-            updated_at: row.try_get("updated_at")?,
-            login_generation,
-        };
         Ok((transaction, credentials))
     }
 
-    pub async fn try_lock_codex_credentials(
-        &self,
-        provider_id: &str,
-    ) -> Result<Option<(Transaction<'static, Postgres>, CodexCredentials)>, ProxyError> {
-        let mut transaction = self.pool.begin().await?;
-        let row = sqlx::query("SELECT c.access_token,c.refresh_token,c.account_id,c.expires_at,c.updated_at FROM provider_credentials c JOIN provider_instances p ON p.id=c.provider_id JOIN accounts a ON a.id=p.account_id WHERE c.provider_id=$1 AND p.enabled AND a.enabled AND c.refresh_token<>'' FOR UPDATE OF c SKIP LOCKED")
-            .bind(provider_id).fetch_optional(&mut *transaction).await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let login_generation =
-            sqlx::query_scalar("SELECT login_generation FROM provider_instances WHERE id=$1")
-                .bind(provider_id)
-                .fetch_one(&mut *transaction)
-                .await?;
-        let credentials = CodexCredentials {
-            access_token: row.try_get("access_token")?,
-            refresh_token: row.try_get("refresh_token")?,
-            account_id: row.try_get("account_id")?,
-            expires_at: row.try_get("expires_at")?,
-            updated_at: row.try_get("updated_at")?,
-            login_generation,
-        };
-        Ok(Some((transaction, credentials)))
-    }
-
-    pub async fn save_codex_credentials(
+    pub async fn save_credentials(
         mut transaction: Transaction<'static, Postgres>,
         provider_id: &str,
-        credentials: &CodexCredentials,
+        credentials: &ProviderCredentials,
+        tokens_changed: bool,
     ) -> Result<(), ProxyError> {
-        sqlx::query("UPDATE provider_credentials SET access_token=$2,refresh_token=$3,account_id=$4,expires_at=$5,updated_at=now() WHERE provider_id=$1")
+        sqlx::query("UPDATE provider_credentials SET access_token=$2,refresh_token=$3,expires_at=$4,metadata=$5,updated_at=CASE WHEN $6 THEN now() ELSE updated_at END WHERE provider_id=$1")
             .bind(provider_id).bind(&credentials.access_token).bind(&credentials.refresh_token)
-            .bind(&credentials.account_id).bind(credentials.expires_at).execute(&mut *transaction).await?;
-        transaction.commit().await?;
-        Ok(())
-    }
-
-    pub async fn anthropic_api_key(&self, provider_id: &str) -> Result<String, ProxyError> {
-        sqlx::query_scalar("SELECT api_key FROM anthropic_credentials WHERE provider_id=$1")
-            .bind(provider_id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or_else(|| {
-                ProxyError::new(
-                    ErrorKind::UpstreamAuth,
-                    "Anthropic API key is not configured",
-                )
-            })
-    }
-
-    pub async fn claude_credentials(
-        &self,
-        provider_id: &str,
-    ) -> Result<ClaudeCredentials, ProxyError> {
-        sqlx::query_as("SELECT c.credentials,c.oauth_account,c.user_id,c.has_completed_onboarding,c.updated_at,p.login_generation FROM claude_credentials c JOIN provider_instances p ON p.id=c.provider_id WHERE c.provider_id=$1")
-            .bind(provider_id).fetch_optional(&self.pool).await?
-            .ok_or_else(|| ProxyError::new(ErrorKind::UpstreamAuth, "Claude subscription credentials are not configured"))
-    }
-
-    pub async fn lock_claude_credentials(
-        &self,
-        provider_id: &str,
-    ) -> Result<(Transaction<'static, Postgres>, ClaudeCredentials), ProxyError> {
-        let mut transaction = self.pool.begin().await?;
-        let row = sqlx::query("SELECT credentials,oauth_account,user_id,has_completed_onboarding,updated_at FROM claude_credentials WHERE provider_id=$1 FOR UPDATE")
-            .bind(provider_id).fetch_optional(&mut *transaction).await?
-            .ok_or_else(|| ProxyError::new(ErrorKind::UpstreamAuth, "Claude subscription credentials are not configured"))?;
-        let login_generation =
-            sqlx::query_scalar("SELECT login_generation FROM provider_instances WHERE id=$1")
-                .bind(provider_id)
-                .fetch_one(&mut *transaction)
-                .await?;
-        let credentials = ClaudeCredentials {
-            credentials: row.try_get("credentials")?,
-            oauth_account: row.try_get("oauth_account")?,
-            user_id: row.try_get("user_id")?,
-            has_completed_onboarding: row.try_get("has_completed_onboarding")?,
-            updated_at: row.try_get("updated_at")?,
-            login_generation,
-        };
-        Ok((transaction, credentials))
-    }
-
-    pub async fn try_lock_claude_credentials(
-        &self,
-        provider_id: &str,
-    ) -> Result<Option<(Transaction<'static, Postgres>, ClaudeCredentials)>, ProxyError> {
-        let mut transaction = self.pool.begin().await?;
-        let row = sqlx::query("SELECT c.credentials,c.oauth_account,c.user_id,c.has_completed_onboarding,c.updated_at FROM claude_credentials c JOIN provider_instances p ON p.id=c.provider_id JOIN accounts a ON a.id=p.account_id WHERE c.provider_id=$1 AND p.enabled AND a.enabled AND NULLIF(c.credentials #>> '{claudeAiOauth,refreshToken}','') IS NOT NULL FOR UPDATE OF c SKIP LOCKED")
-            .bind(provider_id).fetch_optional(&mut *transaction).await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let login_generation =
-            sqlx::query_scalar("SELECT login_generation FROM provider_instances WHERE id=$1")
-                .bind(provider_id)
-                .fetch_one(&mut *transaction)
-                .await?;
-        let credentials = ClaudeCredentials {
-            credentials: row.try_get("credentials")?,
-            oauth_account: row.try_get("oauth_account")?,
-            user_id: row.try_get("user_id")?,
-            has_completed_onboarding: row.try_get("has_completed_onboarding")?,
-            updated_at: row.try_get("updated_at")?,
-            login_generation,
-        };
-        Ok(Some((transaction, credentials)))
-    }
-
-    pub async fn save_claude_credentials(
-        mut transaction: Transaction<'static, Postgres>,
-        provider_id: &str,
-        credentials: &ClaudeCredentials,
-    ) -> Result<(), ProxyError> {
-        sqlx::query("UPDATE claude_credentials SET credentials=$2,oauth_account=$3,user_id=$4,has_completed_onboarding=$5,updated_at=CASE WHEN credentials #> '{claudeAiOauth,accessToken}' IS DISTINCT FROM $2::jsonb #> '{claudeAiOauth,accessToken}' OR credentials #> '{claudeAiOauth,refreshToken}' IS DISTINCT FROM $2::jsonb #> '{claudeAiOauth,refreshToken}' OR credentials #> '{claudeAiOauth,expiresAt}' IS DISTINCT FROM $2::jsonb #> '{claudeAiOauth,expiresAt}' THEN now() ELSE updated_at END WHERE provider_id=$1")
-            .bind(provider_id).bind(&credentials.credentials).bind(&credentials.oauth_account)
-            .bind(&credentials.user_id).bind(credentials.has_completed_onboarding).execute(&mut *transaction).await?;
+            .bind(credentials.expires_at).bind(&credentials.metadata).bind(tokens_changed)
+            .execute(&mut *transaction).await?;
         transaction.commit().await?;
         Ok(())
     }

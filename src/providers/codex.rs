@@ -15,10 +15,11 @@ use super::{auth_json, credentials_need_refresh};
 use crate::{
     core::{
         ContentPart, ErrorKind, EventStream, FinishReason, ImageRequest, InferenceRequest,
-        Provider, ProviderEvent, ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
+        Provider, ProviderEvent, ProviderKind, ProxyError, Role, Tool, ToolChoice, Usage,
+        WebSearchStatus,
     },
     metrics::{Metrics, Stage},
-    store::{CodexCredentials, PgStore, QuotaWindow},
+    store::{PgStore, ProviderCredentials, QuotaWindow},
 };
 
 // Protocol follows openai/codex 091008729d5572712ac08964a9602eb71cf31428, codex-rs/login/src.
@@ -42,7 +43,7 @@ pub struct DeviceLogin {
 
 pub enum LoginPoll {
     Pending,
-    Complete(CodexCredentials),
+    Complete(ProviderCredentials),
 }
 
 #[derive(Deserialize)]
@@ -159,8 +160,8 @@ impl CodexAuth {
 
     pub async fn refresh(
         &self,
-        credentials: &CodexCredentials,
-    ) -> Result<CodexCredentials, ProxyError> {
+        credentials: &ProviderCredentials,
+    ) -> Result<ProviderCredentials, ProxyError> {
         let response = self
             .client
             .post(format!("{}/oauth/token", self.issuer))
@@ -183,19 +184,19 @@ impl CodexAuth {
 impl TokenResponse {
     fn credentials(
         self,
-        previous: Option<&CodexCredentials>,
-    ) -> Result<CodexCredentials, ProxyError> {
+        previous: Option<&ProviderCredentials>,
+    ) -> Result<ProviderCredentials, ProxyError> {
         let id_claims = self.id_token.as_deref().map(jwt_claims).transpose()?;
         let account_id = id_claims
             .as_ref()
             .and_then(|claims| claims["https://api.openai.com/auth"]["chatgpt_account_id"].as_str())
-            .or_else(|| previous.map(|p| p.account_id.as_str()))
+            .or_else(|| previous.and_then(|p| p.account_id.as_deref()))
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 ProxyError::new(ErrorKind::UpstreamAuth, "Codex account identifier missing")
             })?
             .to_owned();
-        if previous.is_some_and(|p| p.account_id != account_id) {
+        if previous.is_some_and(|p| p.account_id.as_ref() != Some(&account_id)) {
             return Err(ProxyError::new(
                 ErrorKind::UpstreamAuth,
                 "Codex account changed during refresh",
@@ -220,15 +221,17 @@ impl TokenResponse {
             });
         let refresh_token = self
             .refresh_token
-            .or_else(|| previous.map(|p| p.refresh_token.clone()))
+            .or_else(|| previous.and_then(|p| p.refresh_token.clone()))
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 ProxyError::new(ErrorKind::UpstreamAuth, "Codex refresh token missing")
             })?;
-        Ok(CodexCredentials {
-            access_token: self.access_token,
-            refresh_token,
-            account_id,
+        Ok(ProviderCredentials {
+            access_token: Some(self.access_token),
+            refresh_token: Some(refresh_token),
+            account_id: Some(account_id),
+            metadata: None,
+            config: None,
             expires_at,
             updated_at: Utc::now(),
             login_generation: previous.map_or(0, |credentials| credentials.login_generation),
@@ -295,13 +298,33 @@ impl CodexProvider {
         }
     }
 
+    fn authenticated_request(
+        &self,
+        url: &str,
+        credentials: &ProviderCredentials,
+    ) -> Result<reqwest::RequestBuilder, ProxyError> {
+        let (Some(token), Some(account_id)) = (&credentials.access_token, &credentials.account_id)
+        else {
+            return Err(ProxyError::new(
+                ErrorKind::UpstreamAuth,
+                "Codex credentials unavailable",
+            ));
+        };
+        Ok(self
+            .client
+            .post(url)
+            .bearer_auth(token)
+            .header("ChatGPT-Account-ID", account_id)
+            .header("originator", "codex_cli_rs"))
+    }
+
     async fn refresh_locked_credentials(
         &self,
         provider_id: &str,
         transaction: Transaction<'static, Postgres>,
-        credentials: CodexCredentials,
+        credentials: ProviderCredentials,
         refresh_stage: Stage,
-    ) -> Result<CodexCredentials, ProxyError> {
+    ) -> Result<ProviderCredentials, ProxyError> {
         let auth = self.auth.clone();
         let provider_id = provider_id.to_owned();
         let metrics = self.metrics.clone();
@@ -311,7 +334,7 @@ impl CodexProvider {
                 if credentials_need_refresh(credentials.expires_at, credentials.updated_at) {
                     let _timer = metrics.time_stage(refresh_stage);
                     let updated = auth.refresh(&credentials).await?;
-                    PgStore::save_codex_credentials(transaction, &provider_id, &updated).await?;
+                    PgStore::save_credentials(transaction, &provider_id, &updated, true).await?;
                     tracing::info!(provider_id, "OAuth credentials refreshed");
                     Ok(updated)
                 } else {
@@ -327,14 +350,14 @@ impl CodexProvider {
         &self,
         provider_id: &str,
         cancellation: &CancellationToken,
-    ) -> Result<CodexCredentials, ProxyError> {
+    ) -> Result<ProviderCredentials, ProxyError> {
         if cancellation.is_cancelled() {
             return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled"));
         }
         let timer = self.metrics.time_stage(Stage::CredentialRead);
         let loaded = tokio::select! {
             _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
-            result = self.store.codex_credentials(provider_id) => result,
+            result = self.store.credentials(provider_id, ProviderKind::Codex) => result,
         };
         drop(timer);
         let credentials = loaded?;
@@ -344,7 +367,7 @@ impl CodexProvider {
         let timer = self.metrics.time_stage(Stage::CredentialLock);
         let locked = tokio::select! {
             _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
-            result = self.store.lock_codex_credentials(provider_id) => result,
+            result = self.store.lock_credentials(provider_id, ProviderKind::Codex) => result,
         };
         drop(timer);
         let (transaction, current) = locked?;
@@ -401,7 +424,10 @@ fn content_parts(content: Vec<ContentPart>, text_type: &str) -> Value {
 impl Provider for CodexProvider {
     async fn refresh_credentials(&self, provider_id: &str) -> Result<(), ProxyError> {
         let timer = self.metrics.time_stage(Stage::MaintenanceCredentialLock);
-        let locked = self.store.try_lock_codex_credentials(provider_id).await;
+        let locked = self
+            .store
+            .try_lock_credentials(provider_id, ProviderKind::Codex)
+            .await;
         drop(timer);
         let Some((transaction, credentials)) = locked? else {
             return Ok(());
@@ -453,11 +479,7 @@ impl Provider for CodexProvider {
         }
         // Codex CLI sends its turn ID here; a proxied request is its own turn.
         let upstream = self
-            .client
-            .post(url)
-            .bearer_auth(&credentials.access_token)
-            .header("ChatGPT-Account-ID", &credentials.account_id)
-            .header("originator", "codex_cli_rs")
+            .authenticated_request(url, &credentials)?
             .header("x-codex-image-turn-id", uuid::Uuid::new_v4().to_string())
             .json(&body);
         let store = self.store.clone();
@@ -554,9 +576,8 @@ impl Provider for CodexProvider {
         body["tool_choice"] = tool_choice;
         let response = tokio::select! {
             _ = cancellation.cancelled() => return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
-            response = self.client.post(&self.responses_url)
-                .bearer_auth(&credentials.access_token).header("ChatGPT-Account-ID", &credentials.account_id)
-                .header("Accept", "text/event-stream").header("originator", "codex_cli_rs")
+            response = self.authenticated_request(&self.responses_url, &credentials)?
+                .header("Accept", "text/event-stream")
                 .json(&body).send() => response.map_err(|_| ProxyError::new(ErrorKind::Upstream, "Codex request failed"))?,
         };
         check_response(

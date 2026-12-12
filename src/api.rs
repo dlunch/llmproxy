@@ -1,15 +1,11 @@
-use std::{
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Instant,
-};
+use std::{sync::Arc, time::Instant};
 
 mod output;
 use output::{chat_stream, collect, image, responses_stream};
 
 use axum::{
-    Extension, Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State, rejection::JsonRejection},
+    Json, Router,
+    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -20,8 +16,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     core::{
-        ContentPart, Credential, ErrorKind, FunctionDefinition, ImageRequest, InferenceRequest,
-        Message, Principal, ProxyError, Role, Tool, ToolCall, ToolChoice,
+        ContentPart, ErrorKind, FunctionDefinition, ImageRequest, InferenceRequest, Message,
+        Principal, ProxyError, Role, Tool, ToolCall, ToolChoice,
     },
     gateway::Gateway,
     metrics::{Metrics, Stage},
@@ -46,11 +42,11 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/responses", post(responses))
         .route(
             "/v1/images/generations",
-            post(|state, headers, peer, body| images(state, headers, peer, body, false)),
+            post(|state, headers, body| images(state, headers, body, false)),
         )
         .route(
             "/v1/images/edits",
-            post(|state, headers, peer, body| images(state, headers, peer, body, true)),
+            post(|state, headers, body| images(state, headers, body, true)),
         )
         .layer(DefaultBodyLimit::max(INFERENCE_BODY_LIMIT))
         .with_state(state)
@@ -432,23 +428,8 @@ fn tools(
     Ok((tools, choice))
 }
 
-async fn authenticate(
-    state: &ApiState,
-    headers: &HeaderMap,
-    peer: Option<IpAddr>,
-) -> Result<Principal, ProxyError> {
+async fn authenticate(state: &ApiState, headers: &HeaderMap) -> Result<Principal, ProxyError> {
     let _timer = state.metrics.time_stage(Stage::Authentication);
-    if !headers.contains_key("authorization") {
-        if let Some(ip) = peer.map(|ip| ip.to_canonical())
-            && let Some(principal) = state.store.authenticate_ip(ip).await?
-        {
-            return Ok(principal);
-        }
-        return Err(ProxyError::new(
-            ErrorKind::Unauthorized,
-            "A bearer token is required",
-        ));
-    }
     let token = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -467,21 +448,12 @@ async fn authenticate(
 async fn chat(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ProxyError> {
     let started = Instant::now();
-    let principal = authenticate(
-        &state,
-        &headers,
-        peer.map(|Extension(ConnectInfo(addr))| addr.ip()),
-    )
-    .await?;
+    let principal = authenticate(&state, &headers).await?;
     let account_id = principal.account_id;
-    let token_id = match &principal.credential {
-        Credential::ApiToken(id) => Some(*id),
-        Credential::AllowedIp { .. } => None,
-    };
+    let token_id = principal.token_id;
     let (stream, mut request_body, model, streaming, include_usage) = async {
         let Json(mut request_body) =
             body.map_err(|_| invalid("Invalid Chat Completions JSON request"))?;
@@ -549,21 +521,12 @@ async fn chat(
 async fn responses(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ProxyError> {
     let started = Instant::now();
-    let principal = authenticate(
-        &state,
-        &headers,
-        peer.map(|Extension(ConnectInfo(addr))| addr.ip()),
-    )
-    .await?;
+    let principal = authenticate(&state, &headers).await?;
     let account_id = principal.account_id;
-    let token_id = match &principal.credential {
-        Credential::ApiToken(id) => Some(*id),
-        Credential::AllowedIp { .. } => None,
-    };
+    let token_id = principal.token_id;
     let (stream, mut request_body, model, streaming) = async {
         let Json(mut request_body) = body.map_err(|_| invalid("Invalid Responses JSON request"))?;
         let body = ResponsesRequest::deserialize(&request_body)
@@ -620,22 +583,13 @@ async fn responses(
 async fn images(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Result<Json<Value>, JsonRejection>,
     edit: bool,
 ) -> Result<Response, ProxyError> {
     let started = Instant::now();
-    let principal = authenticate(
-        &state,
-        &headers,
-        peer.map(|Extension(ConnectInfo(addr))| addr.ip()),
-    )
-    .await?;
+    let principal = authenticate(&state, &headers).await?;
     let account_id = principal.account_id;
-    let token_id = match &principal.credential {
-        Credential::ApiToken(id) => Some(*id),
-        Credential::AllowedIp { .. } => None,
-    };
+    let token_id = principal.token_id;
     let (stream, mut request_body, reference_images) = async {
         let Json(mut request_body) = body.map_err(|_| invalid("Invalid Images JSON request"))?;
         let mut images = Vec::new();

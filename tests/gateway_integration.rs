@@ -150,7 +150,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
     let token_id = Uuid::new_v4();
     let principal = || llmproxy::core::Principal {
         account_id,
-        credential: llmproxy::core::Credential::ApiToken(token_id),
+        token_id,
     };
     let token = Uuid::new_v4().to_string();
     let digest = Sha256::digest(token.as_bytes()).to_vec();
@@ -165,9 +165,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
     .unwrap();
     let authenticated = store.authenticate_token(&digest).await.unwrap().unwrap();
     assert_eq!(authenticated.account_id, account_id);
-    assert!(
-        matches!(authenticated.credential, llmproxy::core::Credential::ApiToken(id) if id == token_id)
-    );
+    assert_eq!(authenticated.token_id, token_id);
     assert!(store.authenticate_token(&[0; 32]).await.unwrap().is_none());
     let prefix = Uuid::new_v4().to_string();
     let a = format!("{prefix}-a");
@@ -268,7 +266,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
         .execute(
             llmproxy::core::Principal {
                 account_id: other_account,
-                credential: llmproxy::core::Credential::ApiToken(other_token),
+                token_id: other_token,
             },
             request("hello"),
             std::time::Instant::now(),
@@ -287,7 +285,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
         matches!(gateway.execute(principal(),excluded, std::time::Instant::now()).await,Err(error) if matches!(error.kind,llmproxy::core::ErrorKind::ModelNotFound))
     );
     assert!(matches!(store.begin_request(llmproxy::store::NewRequest {
-        id:Uuid::new_v4(),account_id,token_id:Some(token_id),ip_range_id:None,client_ip:None,
+        id:Uuid::new_v4(),account_id,token_id,
         requested_model:"test",provider_id:&foreign,upstream_model:"test",
         started_at:Utc::now(),deadline_at:Utc::now()+chrono::Duration::seconds(10),
     }).await,Err(error) if matches!(error.kind,llmproxy::core::ErrorKind::Persistence)));
@@ -300,7 +298,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
     removed.model = "foreign-only".into();
     assert!(matches!(gateway.execute(llmproxy::core::Principal {
         account_id: other_account,
-        credential: llmproxy::core::Credential::ApiToken(other_token),
+        token_id: other_token,
     }, removed, std::time::Instant::now()).await, Err(error) if matches!(error.kind, llmproxy::core::ErrorKind::ModelNotFound)));
     for (id, owner) in [
         (&a, account_id),
@@ -478,7 +476,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
             .execute(
                 llmproxy::core::Principal {
                     account_id,
-                    credential: llmproxy::core::Credential::ApiToken(Uuid::new_v4())
+                    token_id: Uuid::new_v4()
                 },
                 request("hello"),
                 std::time::Instant::now()
@@ -520,83 +518,6 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
         llmproxy::core::ErrorKind::Upstream
     ));
     assert!(oversized.next().await.is_none());
-    let range_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO account_ip_ranges(id,account_id,network) VALUES ($1,$2,'192.0.2.0/24')",
-    )
-    .bind(range_id)
-    .bind(account_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    let client_ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
-    let mut trusted = gateway
-        .execute(
-            store.authenticate_ip(client_ip).await.unwrap().unwrap(),
-            request("hello"),
-            std::time::Instant::now(),
-        )
-        .await
-        .unwrap();
-    let trusted_id = trusted.request_id;
-    while let Some(event) = trusted.next().await {
-        event.unwrap();
-    }
-    let identity: (Option<Uuid>, Option<ipnetwork::IpNetwork>) =
-        sqlx::query_as("SELECT api_token_id,client_ip FROM requests WHERE id=$1")
-            .bind(trusted_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(identity.0.is_none());
-    assert_eq!(identity.1.unwrap().ip(), client_ip);
-    let usage = store
-        .routing_snapshot(account_id, "test")
-        .await
-        .unwrap()
-        .0
-        .usage;
-    assert_eq!(usage.account_id, account_id);
-    assert_eq!(usage.input_tokens + usage.output_tokens, 42);
-    let specific_range = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO account_ip_ranges(id,account_id,network) VALUES ($1,$2,'192.0.2.10/32')",
-    )
-    .bind(specific_range)
-    .bind(other_account)
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        store
-            .authenticate_ip(client_ip)
-            .await
-            .unwrap()
-            .unwrap()
-            .account_id,
-        other_account
-    );
-    sqlx::query("UPDATE accounts SET enabled=false WHERE id=$1")
-        .bind(other_account)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .authenticate_ip(client_ip)
-            .await
-            .unwrap()
-            .unwrap()
-            .account_id,
-        account_id
-    );
-    assert!(
-        store
-            .authenticate_ip("198.51.100.1".parse().unwrap())
-            .await
-            .unwrap()
-            .is_none()
-    );
     let second_digest = Sha256::digest(Uuid::new_v4().as_bytes()).to_vec();
     let second_token = Uuid::new_v4();
     sqlx::query(
@@ -629,7 +550,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
         .unwrap()
         .0
         .usage;
-    assert_eq!(usage.input_tokens + usage.output_tokens, 47);
+    assert_eq!(usage.input_tokens + usage.output_tokens, 42);
     let mut timed_with_usage = gateway
         .execute(
             principal(),
@@ -680,7 +601,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
         .unwrap()
         .0
         .usage;
-    assert_eq!(usage.input_tokens + usage.output_tokens, 51);
+    assert_eq!(usage.input_tokens + usage.output_tokens, 46);
     let totals_match: bool = sqlx::query_scalar("SELECT p.input_tokens=COALESCE(sum(r.input_tokens),0) AND p.output_tokens=COALESCE(sum(r.output_tokens),0) FROM provider_instances p LEFT JOIN requests r ON r.provider_id=p.id WHERE p.id=$1 GROUP BY p.id")
         .bind(&b).fetch_one(&pool).await.unwrap();
     assert!(totals_match);
@@ -689,9 +610,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
         .begin_request(llmproxy::store::NewRequest {
             id: expired_id,
             account_id,
-            token_id: Some(token_id),
-            ip_range_id: None,
-            client_ip: None,
+            token_id,
             requested_model: "test",
             provider_id: &b,
             upstream_model: "test",
@@ -733,7 +652,6 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
             .unwrap()
             .is_none()
     );
-    assert!(store.authenticate_ip(client_ip).await.unwrap().is_none());
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&admin)
@@ -746,16 +664,14 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
     ));
 }
 
-#[tokio::test]
-#[ignore = "requires TEST_DATABASE_URL pointing to disposable PostgreSQL"]
-async fn usage_migration_and_mutations_preserve_atomic_totals() {
+async fn migration_database(version: i64) -> (sqlx::PgPool, sqlx::PgPool, String) {
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let admin = PgPoolOptions::new()
         .max_connections(1)
         .connect(&url)
         .await
         .unwrap();
-    let schema = format!("usage_{}", Uuid::new_v4().simple());
+    let schema = format!("migration_{}", Uuid::new_v4().simple());
     sqlx::query(&format!("CREATE SCHEMA {schema}"))
         .execute(&admin)
         .await
@@ -774,17 +690,147 @@ async fn usage_migration_and_mutations_preserve_atomic_totals() {
         .await
         .unwrap();
     let initial = tempfile::tempdir().unwrap();
-    std::fs::write(
-        initial.path().join("0001_initial.sql"),
-        include_str!("../migrations/0001_initial.sql"),
-    )
-    .unwrap();
+    for migration in sqlx::migrate!().iter().filter(|m| m.version <= version) {
+        std::fs::write(
+            initial.path().join(format!(
+                "{}_{}.sql",
+                migration.version, migration.description
+            )),
+            migration.sql.as_bytes(),
+        )
+        .unwrap();
+    }
     sqlx::migrate::Migrator::new(initial.path())
         .await
         .unwrap()
         .run(&pool)
         .await
         .unwrap();
+    (pool, admin, schema)
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to disposable PostgreSQL"]
+async fn migration_preserves_provider_credentials() {
+    use llmproxy::core::ProviderKind;
+    use serde_json::json;
+
+    let (pool, admin, schema) = migration_database(4).await;
+    sqlx::raw_sql(r#"
+        INSERT INTO accounts(id,label) VALUES (gen_random_uuid(),'owner');
+        INSERT INTO provider_instances(id,account_id,kind,label,login_generation)
+            SELECT kind,id,kind,kind,7 FROM accounts CROSS JOIN unnest(ARRAY['codex','claude','anthropic']) AS kind;
+        INSERT INTO provider_credentials VALUES ('codex','access','refresh','workspace','2030-01-01 00:00:00.123456+00','epoch');
+        INSERT INTO claude_credentials VALUES ('claude',
+            '{"claudeAiOauth":{"accessToken":"claude-access","refreshToken":"claude-refresh","expiresAt":1893456000123,"scopes":["user:inference"],"extra":true},"other":42}',
+            '{"accountUuid":"abc","organizationUuid":null}','user',false,'epoch');
+        INSERT INTO anthropic_credentials VALUES ('anthropic','sk-fixture','epoch');
+        INSERT INTO provider_login_sessions(id,provider_id,status,expires_at,state)
+            VALUES (gen_random_uuid(),'claude','pending',now()+interval '1 hour','pending-state');
+    "#).execute(&pool).await.unwrap();
+    let store = PgStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    let codex = store
+        .credentials("codex", ProviderKind::Codex)
+        .await
+        .unwrap();
+    let claude = store
+        .credentials("claude", ProviderKind::Claude)
+        .await
+        .unwrap();
+    let anthropic = store
+        .credentials("anthropic", ProviderKind::Anthropic)
+        .await
+        .unwrap();
+    for credential in [&codex, &claude, &anthropic] {
+        assert_eq!(credential.updated_at, chrono::DateTime::UNIX_EPOCH);
+        assert_eq!(credential.login_generation, 7);
+    }
+    assert_eq!(codex.access_token.as_deref(), Some("access"));
+    assert_eq!(codex.refresh_token.as_deref(), Some("refresh"));
+    assert_eq!(codex.account_id.as_deref(), Some("workspace"));
+    assert_eq!(
+        codex.expires_at.unwrap().timestamp_micros(),
+        1_893_456_000_123_456
+    );
+    assert_eq!(claude.access_token.as_deref(), Some("claude-access"));
+    assert_eq!(claude.refresh_token.as_deref(), Some("claude-refresh"));
+    assert_eq!(
+        claude.expires_at.unwrap().timestamp_millis(),
+        1_893_456_000_123
+    );
+    assert_eq!(
+        claude.metadata.unwrap(),
+        json!({"claudeAiOauth":{"scopes":["user:inference"],"extra":true},"other":42})
+    );
+    assert_eq!(
+        claude.config.unwrap(),
+        json!({"oauthAccount":{"accountUuid":"abc","organizationUuid":null},"userID":"user","hasCompletedOnboarding":false})
+    );
+    assert_eq!(anthropic.access_token.as_deref(), Some("sk-fixture"));
+    assert!(anthropic.refresh_token.is_none() && anthropic.expires_at.is_none());
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM provider_login_sessions WHERE provider_id='claude' AND status='pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "pending-state");
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to disposable PostgreSQL"]
+async fn removing_ip_auth_preserves_historical_usage() {
+    let (pool, admin, schema) = migration_database(5).await;
+    sqlx::raw_sql("
+        INSERT INTO accounts(id,label) VALUES (gen_random_uuid(),'owner');
+        INSERT INTO provider_instances(id,account_id,kind,label) SELECT 'provider',id,'codex','test' FROM accounts;
+        INSERT INTO account_ip_ranges(id,account_id,network) SELECT gen_random_uuid(),id,'192.0.2.0/24' FROM accounts;
+        INSERT INTO requests(id,account_id,ip_range_id,client_ip,requested_model,provider_id,upstream_model,started_at,deadline_at,outcome,input_tokens,output_tokens)
+            SELECT gen_random_uuid(),account_id,id,'192.0.2.10','test','provider','test',now(),now(),'succeeded',11,7 FROM account_ip_ranges;
+    ").execute(&pool).await.unwrap();
+    let (id, account): (Uuid, Uuid) = sqlx::query_as("SELECT id,account_id FROM requests")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let store = PgStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    let row: (Option<Uuid>, i64, i64) =
+        sqlx::query_as("SELECT api_token_id,input_tokens,output_tokens FROM requests WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, (None, 11, 7));
+    let usage = store
+        .routing_snapshot(account, "test")
+        .await
+        .unwrap()
+        .0
+        .usage;
+    assert_eq!((usage.input_tokens, usage.output_tokens), (11, 7));
+    assert_eq!(
+        store.provider_states(account).await.unwrap()[0].accumulated_tokens,
+        18
+    );
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to disposable PostgreSQL"]
+async fn usage_migration_and_mutations_preserve_atomic_totals() {
+    let (pool, admin, schema) = migration_database(1).await;
     let account = Uuid::new_v4();
     let token = Uuid::new_v4();
     let historical = Uuid::new_v4();
@@ -849,9 +895,7 @@ async fn usage_migration_and_mutations_preserve_atomic_totals() {
         .begin_request(llmproxy::store::NewRequest {
             id: running,
             account_id: account,
-            token_id: Some(token),
-            ip_range_id: None,
-            client_ip: None,
+            token_id: token,
             requested_model: "test",
             provider_id: "provider",
             upstream_model: "test",
@@ -906,9 +950,7 @@ async fn usage_migration_and_mutations_preserve_atomic_totals() {
         .begin_request(llmproxy::store::NewRequest {
             id: unsaved,
             account_id: account,
-            token_id: Some(token),
-            ip_range_id: None,
-            client_ip: None,
+            token_id: token,
             requested_model: "test",
             provider_id: "provider",
             upstream_model: "test",

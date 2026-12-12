@@ -18,14 +18,10 @@ pub struct ManagedAccount {
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct PasswordAccount {
-    pub id: Uuid,
+    #[sqlx(flatten)]
+    pub account: ManagedAccount,
     pub password_hash: String,
-}
-
-#[derive(Clone, sqlx::FromRow)]
-pub struct ManagementSession {
-    pub id: Uuid,
-    pub account_id: Uuid,
+    pub login_generation: i64,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -120,42 +116,32 @@ impl PgStore {
         &self,
         email: &str,
     ) -> Result<Option<PasswordAccount>, ProxyError> {
-        Ok(sqlx::query_as("SELECT id,password_hash FROM accounts WHERE email=$1 AND enabled AND password_hash IS NOT NULL")
+        Ok(sqlx::query_as("SELECT id,email,label,created_at,password_hash,login_generation FROM accounts WHERE email=$1 AND enabled AND password_hash IS NOT NULL")
             .bind(email).fetch_optional(&self.pool).await?)
     }
 
-    pub(crate) async fn create_management_session(
+    pub(crate) async fn check_management_login(
         &self,
         account_id: Uuid,
-        token_digest: &[u8],
-        expires_at: DateTime<Utc>,
-    ) -> Result<ManagedAccount, ProxyError> {
-        let mut transaction = self.pool.begin().await?;
-        let account = sqlx::query_as("SELECT id,email,label,created_at FROM accounts WHERE id=$1 AND enabled AND email IS NOT NULL FOR SHARE")
-            .bind(account_id).fetch_optional(&mut *transaction).await?
-            .ok_or_else(|| ProxyError::new(ErrorKind::Unauthorized, "Invalid email or password"))?;
-        sqlx::query("INSERT INTO management_sessions(id,account_id,token_hash,expires_at) VALUES ($1,$2,$3,$4)")
-            .bind(Uuid::new_v4()).bind(account_id).bind(token_digest).bind(expires_at)
-            .execute(&mut *transaction).await?;
-        transaction.commit().await?;
-        Ok(account)
-    }
-
-    pub(crate) async fn authenticate_management_session(
-        &self,
-        token_digest: &[u8],
-    ) -> Result<Option<ManagementSession>, ProxyError> {
-        Ok(sqlx::query_as("SELECT s.id,s.account_id FROM management_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.token_hash=$1 AND s.expires_at>now() AND a.enabled AND a.email IS NOT NULL")
-            .bind(token_digest).fetch_optional(&self.pool).await?)
-    }
-
-    pub(crate) async fn revoke_management_session(
-        &self,
-        session: &ManagementSession,
+        login_generation: i64,
     ) -> Result<(), ProxyError> {
-        sqlx::query("DELETE FROM management_sessions WHERE id=$1 AND account_id=$2")
-            .bind(session.id)
-            .bind(session.account_id)
+        let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND login_generation=$2 AND enabled AND email IS NOT NULL)")
+            .bind(account_id).bind(login_generation).fetch_one(&self.pool).await?;
+        if !valid {
+            return Err(ProxyError::new(
+                ErrorKind::Unauthorized,
+                "Invalid management login",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn revoke_management_logins(
+        &self,
+        account_id: Uuid,
+    ) -> Result<(), ProxyError> {
+        sqlx::query("UPDATE accounts SET login_generation=login_generation+1 WHERE id=$1")
+            .bind(account_id)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -232,7 +218,7 @@ impl PgStore {
         &self,
         account_id: Uuid,
     ) -> Result<Vec<ManagedProvider>, ProxyError> {
-        Ok(sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,CASE p.kind WHEN 'codex' THEN EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) WHEN 'claude' THEN EXISTS(SELECT 1 FROM claude_credentials c WHERE c.provider_id=p.id) WHEN 'anthropic' THEN EXISTS(SELECT 1 FROM anthropic_credentials c WHERE c.provider_id=p.id) END AS authenticated FROM provider_instances p WHERE p.account_id=$1 AND p.kind IS NOT NULL ORDER BY p.label,p.id")
+        Ok(sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) AS authenticated FROM provider_instances p WHERE p.account_id=$1 AND p.kind IS NOT NULL ORDER BY p.label,p.id")
             .bind(account_id).fetch_all(&self.pool).await?)
     }
 
@@ -241,7 +227,7 @@ impl PgStore {
         account_id: Uuid,
         id: &str,
     ) -> Result<ManagedProvider, ProxyError> {
-        sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,CASE p.kind WHEN 'codex' THEN EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) WHEN 'claude' THEN EXISTS(SELECT 1 FROM claude_credentials c WHERE c.provider_id=p.id) WHEN 'anthropic' THEN EXISTS(SELECT 1 FROM anthropic_credentials c WHERE c.provider_id=p.id) END AS authenticated FROM provider_instances p WHERE p.id=$1 AND p.account_id=$2 AND p.kind IS NOT NULL")
+        sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) AS authenticated FROM provider_instances p WHERE p.id=$1 AND p.account_id=$2 AND p.kind IS NOT NULL")
             .bind(id).bind(account_id).fetch_optional(&self.pool).await?
             .ok_or_else(|| ProxyError::new(ErrorKind::NotFound, "Provider not found"))
     }
@@ -274,7 +260,7 @@ impl PgStore {
     }
 
     pub async fn save_anthropic_api_key(&self, id: &str, api_key: &str) -> Result<(), ProxyError> {
-        sqlx::query("INSERT INTO anthropic_credentials(provider_id,api_key) VALUES ($1,$2) ON CONFLICT(provider_id) DO UPDATE SET api_key=EXCLUDED.api_key,updated_at=now()")
+        sqlx::query("INSERT INTO provider_credentials(provider_id,access_token) VALUES ($1,$2) ON CONFLICT(provider_id) DO UPDATE SET access_token=EXCLUDED.access_token,updated_at=now()")
             .bind(id).bind(api_key).execute(&self.pool).await?;
         Ok(())
     }
@@ -345,15 +331,6 @@ impl PgStore {
                 .map_err(write_error)?;
         }
         transaction.commit().await?;
-        Ok(())
-    }
-
-    pub async fn cleanup_expired_sessions(&self) -> Result<(), ProxyError> {
-        sqlx::query("DELETE FROM management_sessions WHERE expires_at<=now()")
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM provider_login_sessions WHERE id IN (SELECT id FROM provider_login_sessions WHERE expires_at<=now() FOR UPDATE SKIP LOCKED)")
-            .execute(&self.pool).await?;
         Ok(())
     }
 }

@@ -11,6 +11,7 @@ import yaml
 chart = pathlib.Path(__file__).resolve().parents[1] / "charts" / "llmproxy"
 defaults = {
     "database": {"existingSecret": "postgres", "key": "url"},
+    "managementJwt": {"existingSecret": "management"},
     "dashboard": {
         "apiUrl": "https://api.example.com",
         "origin": "https://dashboard.example.com",
@@ -28,7 +29,10 @@ def render(values):
         )
 
 
-for section, key in (("database", "existingSecret"), ("dashboard", "apiUrl"), ("dashboard", "origin")):
+for section, key in (
+    ("database", "existingSecret"), ("managementJwt", "existingSecret"),
+    ("dashboard", "apiUrl"), ("dashboard", "origin"),
+):
     values = copy.deepcopy(defaults)
     values[section][key] = ""
     result = render(values)
@@ -38,6 +42,7 @@ for section, key in (("database", "existingSecret"), ("dashboard", "apiUrl"), ("
 for custom_config in (False, True):
     values = copy.deepcopy(defaults)
     if custom_config:
+        values["managementJwt"]["key"] = "signing-key"
         values.update({
             "replicaCount": 3,
             "image": {"tag": "api-test"},
@@ -107,6 +112,9 @@ for custom_config in (False, True):
             assert pod["terminationGracePeriodSeconds"] > config["request_timeout_seconds"] + 30
             env = {item["name"]: item for item in container["env"]}
             assert env["DATABASE_URL"]["valueFrom"]["secretKeyRef"] == {"name": "postgres", "key": "url"}
+            assert env["MANAGEMENT_JWT_SECRET"]["valueFrom"]["secretKeyRef"] == {
+                "name": "management", "key": "signing-key" if custom_config else "MANAGEMENT_JWT_SECRET",
+            }
             assert env["LLMPROXY_CONFIG"]["value"] == "/etc/llmproxy/config.toml"
             probe_path = "/health"
         else:

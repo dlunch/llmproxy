@@ -1,3 +1,5 @@
+mod common;
+
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -14,7 +16,7 @@ use llmproxy::{
         ProviderEvent, ProviderKind, ProxyError, Usage,
     },
     gateway::{ConfiguredPolicy, Gateway},
-    management::{ManagementState, oauth::OAuthManager, router},
+    management::{ManagementJwt, ManagementState, oauth::OAuthManager, router},
     metrics::Metrics,
     providers::{claude::ClaudeAuth, codex::CodexAuth},
     store::PgStore,
@@ -119,7 +121,12 @@ impl Fixture {
             })
         });
         let app = router(
-            ManagementState::new(store, oauth, true),
+            ManagementState::new(
+                store,
+                oauth,
+                true,
+                ManagementJwt::new(common::JWT_SECRET).unwrap(),
+            ),
             Some("https://dashboard.example.test".parse().unwrap()),
         )
         .merge(api);
@@ -217,7 +224,13 @@ impl Fixture {
         assert_eq!(headers["cache-control"], "no-store");
         assert!(body.get("token").is_none());
         let cookie = headers["set-cookie"].to_str().unwrap();
-        for flag in ["HttpOnly", "SameSite=Strict", "Secure", "Path=/management"] {
+        for flag in [
+            "HttpOnly",
+            "SameSite=Strict",
+            "Secure",
+            "Path=/management",
+            "Max-Age=34560000",
+        ] {
             assert!(cookie.contains(flag), "{cookie}");
         }
         cookie.split(';').next().unwrap().to_owned()
@@ -235,7 +248,7 @@ impl Fixture {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL pointing to disposable PostgreSQL"]
-async fn signup_codes_password_sessions_and_account_isolation() {
+async fn signup_codes_password_login_and_account_isolation() {
     let fixture = Fixture::new().await;
     for origin in [
         "https://dashboard.example.test",
@@ -394,6 +407,32 @@ async fn signup_codes_password_sessions_and_account_isolation() {
     );
     let cookie = fixture.login("ONE@example.com").await;
     let other_cookie = fixture.login("two@example.com").await;
+    let token = cookie.strip_prefix("llmproxy_session=").unwrap();
+    let claims: Value = jsonwebtoken::dangerous::insecure_decode_claims(token).unwrap();
+    assert_eq!(claims["sub"], account["id"]);
+    assert_eq!(claims["login_generation"], 0);
+    assert!(claims.get("exp").is_none());
+    let (message, signature) = cookie.rsplit_once('.').unwrap();
+    let changed = if signature.starts_with('A') { 'B' } else { 'A' };
+    let wrong_key =
+        common::management_token(account_id, b"another independent fixture signing key");
+    for invalid in [
+        format!("{message}.{changed}{}", &signature[1..]),
+        format!("llmproxy_session={wrong_key}"),
+    ] {
+        assert_eq!(
+            fixture
+                .request(
+                    Method::GET,
+                    "/management/account",
+                    Some(&invalid),
+                    Value::Null
+                )
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
     assert_eq!(
         fixture
             .request(
@@ -506,17 +545,18 @@ async fn signup_codes_password_sessions_and_account_isolation() {
             .is_none()
     );
 
+    let (status, headers, _) = fixture
+        .request(
+            Method::DELETE,
+            "/management/session",
+            Some(&cookie),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(
-        fixture
-            .request(
-                Method::DELETE,
-                "/management/session",
-                Some(&cookie),
-                Value::Null
-            )
-            .await
-            .0,
-        StatusCode::NO_CONTENT
+        headers["set-cookie"],
+        "llmproxy_session=; Path=/management; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
     );
     assert_eq!(
         fixture
@@ -531,13 +571,23 @@ async fn signup_codes_password_sessions_and_account_isolation() {
         StatusCode::UNAUTHORIZED
     );
     let cookie = fixture.login("one@example.com").await;
-    sqlx::query(
-        "UPDATE management_sessions SET expires_at=now()-interval '1 second' WHERE account_id=$1",
-    )
-    .bind(account_id)
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
+    assert_eq!(
+        fixture
+            .request(
+                Method::GET,
+                "/management/account",
+                Some(&cookie),
+                Value::Null
+            )
+            .await
+            .2["id"],
+        account["id"]
+    );
+    sqlx::query("UPDATE accounts SET enabled=false WHERE id=$1")
+        .bind(account_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
     assert_eq!(
         fixture
             .request(
@@ -550,11 +600,6 @@ async fn signup_codes_password_sessions_and_account_isolation() {
             .0,
         StatusCode::UNAUTHORIZED
     );
-    sqlx::query("UPDATE accounts SET enabled=false WHERE id=$1")
-        .bind(account_id)
-        .execute(&fixture.pool)
-        .await
-        .unwrap();
     assert_eq!(
         fixture
             .request(
@@ -925,7 +970,6 @@ async fn provider_configuration_atomic_routing_and_per_token_history() {
                 .any(|line| line.starts_with("llmproxy_requests_total{")
                     && line.contains(&format!("provider=\"{provider}\""))
                     && line.contains(&format!("api_token_id=\"{token_id}\""))
-                    && line.contains("auth_source=\"api_token\"")
                     && line.contains(&format!("outcome=\"{outcome}\""))
                     && line.ends_with(" 1")),
             "{metrics}"
@@ -1067,12 +1111,13 @@ async fn anthropic_api_keys_are_write_only_and_kind_specific() {
             provider,
             json!({"id":ids[0],"kind":"anthropic","label":"anthropic","enabled":true,"authenticated":true})
         );
-        let stored: String =
-            sqlx::query_scalar("SELECT api_key FROM anthropic_credentials WHERE provider_id=$1")
-                .bind(&ids[0])
-                .fetch_one(&fixture.pool)
-                .await
-                .unwrap();
+        let stored: String = sqlx::query_scalar(
+            "SELECT access_token FROM provider_credentials WHERE provider_id=$1",
+        )
+        .bind(&ids[0])
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
         assert_eq!(stored, key.trim());
     }
     let (_, _, providers) = fixture

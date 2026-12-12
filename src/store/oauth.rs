@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::core::{ErrorKind, ProviderKind, ProxyError};
 
-use super::{ClaudeCredentials, CodexCredentials, PgStore};
+use super::{PgStore, ProviderCredentials};
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct ProviderLogin {
@@ -19,11 +19,6 @@ pub(crate) struct ProviderLogin {
     pub next_poll_at: Option<DateTime<Utc>>,
     pub state: Option<String>,
     pub code_verifier: Option<String>,
-}
-
-pub(crate) enum LoginCredentials {
-    Codex(CodexCredentials),
-    Claude(ClaudeCredentials),
 }
 
 impl PgStore {
@@ -78,25 +73,10 @@ impl PgStore {
         let login: ProviderLogin = sqlx::query_as("SELECT s.*,p.kind FROM provider_login_sessions s JOIN provider_instances p ON p.id=s.provider_id WHERE p.account_id=$1 AND s.provider_id=$2 AND s.id=$3 AND s.status='processing' FOR UPDATE OF s")
             .bind(account_id).bind(provider_id).bind(id).fetch_optional(&mut *transaction).await?
             .ok_or_else(||ProxyError::new(ErrorKind::Conflict,"Provider login was replaced"))?;
-        match login.kind {
-            ProviderKind::Codex => {
-                sqlx::query(
-                    "SELECT provider_id FROM provider_credentials WHERE provider_id=$1 FOR UPDATE",
-                )
-                .bind(provider_id)
-                .fetch_optional(&mut *transaction)
-                .await?;
-            }
-            ProviderKind::Claude => {
-                sqlx::query(
-                    "SELECT provider_id FROM claude_credentials WHERE provider_id=$1 FOR UPDATE",
-                )
-                .bind(provider_id)
-                .fetch_optional(&mut *transaction)
-                .await?;
-            }
-            ProviderKind::Anthropic => unreachable!("API-key providers never start a login"),
-        }
+        sqlx::query("SELECT provider_id FROM provider_credentials WHERE provider_id=$1 FOR UPDATE")
+            .bind(provider_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
         Ok((transaction, login))
     }
 
@@ -129,7 +109,7 @@ impl PgStore {
     pub(crate) async fn finish_provider_login(
         mut transaction: Transaction<'static, Postgres>,
         login: &ProviderLogin,
-        credentials: LoginCredentials,
+        credentials: ProviderCredentials,
     ) -> Result<(), ProxyError> {
         sqlx::query(
             "UPDATE provider_instances SET login_generation=login_generation+1 WHERE id=$1",
@@ -137,21 +117,19 @@ impl PgStore {
         .bind(&login.provider_id)
         .execute(&mut *transaction)
         .await?;
-        match credentials {
-            LoginCredentials::Codex(credentials) => {
-                sqlx::query("INSERT INTO provider_credentials(provider_id,access_token,refresh_token,account_id,expires_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(provider_id) DO UPDATE SET access_token=EXCLUDED.access_token,refresh_token=EXCLUDED.refresh_token,account_id=EXCLUDED.account_id,expires_at=EXCLUDED.expires_at,updated_at=now()")
-                    .bind(&login.provider_id).bind(credentials.access_token).bind(credentials.refresh_token)
-                    .bind(credentials.account_id).bind(credentials.expires_at).execute(&mut *transaction).await?;
-            }
-            LoginCredentials::Claude(credentials) => {
-                sqlx::query("INSERT INTO claude_credentials(provider_id,credentials,oauth_account,user_id,has_completed_onboarding) VALUES($1,$2,$3,$4,$5) ON CONFLICT(provider_id) DO UPDATE SET credentials=EXCLUDED.credentials,oauth_account=EXCLUDED.oauth_account,user_id=EXCLUDED.user_id,has_completed_onboarding=EXCLUDED.has_completed_onboarding,updated_at=now()")
-                    .bind(&login.provider_id).bind(credentials.credentials).bind(credentials.oauth_account)
-                    .bind(credentials.user_id).bind(credentials.has_completed_onboarding).execute(&mut *transaction).await?;
-            }
-        }
+        sqlx::query("INSERT INTO provider_credentials(provider_id,access_token,refresh_token,account_id,expires_at,metadata,config) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(provider_id) DO UPDATE SET access_token=EXCLUDED.access_token,refresh_token=EXCLUDED.refresh_token,account_id=EXCLUDED.account_id,expires_at=EXCLUDED.expires_at,metadata=EXCLUDED.metadata,config=EXCLUDED.config,updated_at=now()")
+            .bind(&login.provider_id).bind(credentials.access_token).bind(credentials.refresh_token)
+            .bind(credentials.account_id).bind(credentials.expires_at).bind(credentials.metadata)
+            .bind(credentials.config).execute(&mut *transaction).await?;
         sqlx::query("UPDATE provider_login_sessions SET status='completed',device_auth_id=NULL,user_code=NULL,interval_seconds=NULL,next_poll_at=NULL,state=NULL,code_verifier=NULL WHERE id=$1")
             .bind(login.id).execute(&mut *transaction).await?;
         transaction.commit().await?;
+        Ok(())
+    }
+
+    pub async fn cleanup_expired_provider_logins(&self) -> Result<(), ProxyError> {
+        sqlx::query("DELETE FROM provider_login_sessions WHERE id IN (SELECT id FROM provider_login_sessions WHERE expires_at<=now() FOR UPDATE SKIP LOCKED)")
+            .execute(&self.pool).await?;
         Ok(())
     }
 }
