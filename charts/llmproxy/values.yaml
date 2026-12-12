@@ -16,7 +16,7 @@ managementJwt:
   key: MANAGEMENT_JWT_SECRET
 
 # Keep grace longer than the request timeout plus 30 seconds for an OAuth refresh.
-terminationGracePeriodSeconds: 180
+terminationGracePeriodSeconds: 660
 resources: {}
 
 dashboard:
@@ -35,7 +35,7 @@ dashboard:
 config: |
   listen = "0.0.0.0:8080"
   max_concurrent_requests = 16
-  request_timeout_seconds = 120
+  request_timeout_seconds = 600
 
   claude_executable = "/usr/local/bin/claude"
   cookie_secure = true

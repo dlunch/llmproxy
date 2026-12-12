@@ -30,7 +30,7 @@ After startup initializes the database, issue a signup code with `scripts/issue-
 | `managementJwt.existingSecret` | Required | Secret containing the management signing key |
 | `managementJwt.key` | `MANAGEMENT_JWT_SECRET` | Signing key entry in the Secret |
 | `config` | Host settings with secure cookies | API TOML host settings; `dashboard_origin` is appended from `dashboard.origin` |
-| `terminationGracePeriodSeconds` | `180` | Graceful request and OAuth refresh shutdown |
+| `terminationGracePeriodSeconds` | `660` | Graceful request and OAuth refresh shutdown |
 | `resources` | `{}` | API container resource requests and limits |
 | `dashboard.image.repository` | `ghcr.io/dlunch/llmproxy-dashboard` | Independent static Nginx image |
 | `dashboard.image.tag` | `latest` | Dashboard image tag; pin alongside the API image |
