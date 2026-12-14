@@ -5,8 +5,8 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use llmproxy::{
     core::{
-        ContentPart, EventStream, FinishReason, InferenceRequest, Message, Provider, ProviderEvent,
-        ProxyError, Role, Usage,
+        Content, ContentPart, EventStream, FinishReason, InferenceRequest, Message, Provider,
+        ProviderEvent, ProxyError, Role, Usage,
     },
     gateway::{ConfiguredPolicy, Gateway, Route, RoutingPolicy},
     metrics::Metrics,
@@ -51,7 +51,13 @@ impl Provider for FakeProvider {
         request: InferenceRequest,
         _: CancellationToken,
     ) -> Result<EventStream, ProxyError> {
-        let [ContentPart::Text(text)] = request.messages[0].content.as_slice() else {
+        let [
+            ContentPart {
+                content: Content::Text(text),
+                ..
+            },
+        ] = request.messages[0].content.as_slice()
+        else {
             panic!("expected text");
         };
         if text == "wait" {
@@ -103,7 +109,10 @@ fn request(text: &str) -> InferenceRequest {
         model: "test".into(),
         messages: vec![Message {
             role: Role::User,
-            content: vec![ContentPart::Text(text.into())],
+            content: vec![ContentPart {
+                content: Content::Text(text.into()),
+                cache_control: None,
+            }],
             tool_calls: vec![],
             tool_call_id: None,
         }],
@@ -113,6 +122,8 @@ fn request(text: &str) -> InferenceRequest {
         stop: vec![],
         tools: vec![],
         tool_choice: llmproxy::core::ToolChoice::Auto,
+        cache_control: None,
+        prompt_cache_key: None,
     }
 }
 

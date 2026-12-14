@@ -9,9 +9,9 @@ use axum::{
 use futures_util::StreamExt;
 use llmproxy::{
     core::{
-        ContentPart, ErrorKind, EventStream, FinishReason, FunctionDefinition, InferenceRequest,
-        Message, Provider, ProviderEvent, ProxyError, Role, Tool, ToolCall, ToolChoice,
-        WebSearchStatus,
+        Content, ContentPart, ErrorKind, EventStream, FinishReason, FunctionDefinition,
+        InferenceRequest, Message, Provider, ProviderEvent, ProxyError, Role, Tool, ToolCall,
+        ToolChoice, WebSearchStatus,
     },
     providers::anthropic::AnthropicProvider,
     store::PgStore,
@@ -216,7 +216,10 @@ async fn fixture() -> Fixture {
 fn message(role: Role, content: &str) -> Message {
     Message {
         role,
-        content: vec![ContentPart::Text(content.into())],
+        content: vec![ContentPart {
+            content: Content::Text(content.into()),
+            cache_control: None,
+        }],
         tool_calls: vec![],
         tool_call_id: None,
     }
@@ -232,6 +235,8 @@ fn request(model: &str) -> InferenceRequest {
         stop: vec![],
         tools: vec![],
         tool_choice: ToolChoice::Auto,
+        cache_control: None,
+        prompt_cache_key: None,
     }
 }
 
@@ -308,12 +313,14 @@ async fn maps_requests_and_streams_text_and_function_calls() {
             ..message(Role::Tool, "")
         },
     ];
-    tools.messages[2]
-        .content
-        .push(ContentPart::Image("https://example.com/map.png".into()));
-    tools.messages[4]
-        .content
-        .push(ContentPart::Image("data:image/png;base64,AA==".into()));
+    tools.messages[2].content.push(ContentPart {
+        content: Content::Image("https://example.com/map.png".into()),
+        cache_control: None,
+    });
+    tools.messages[4].content.push(ContentPart {
+        content: Content::Image("data:image/png;base64,AA==".into()),
+        cache_control: None,
+    });
     tools.temperature = Some(0.5);
     tools.max_output_tokens = Some(512);
     tools.stop = vec!["END".into()];
@@ -394,6 +401,56 @@ async fn maps_requests_and_streams_text_and_function_calls() {
         matches!(infer(provider, unanswered).await, Err(error) if matches!(error.kind, ErrorKind::InvalidRequest))
     );
     assert_eq!(captured.lock().unwrap().len(), 2);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL PostgreSQL"]
+async fn forwards_client_cache_markers() {
+    let fixture = fixture().await;
+    let mut cached = request("text");
+    let marker = json!({"type":"ephemeral","ttl":"1h"});
+    cached.cache_control = Some(json!({"type":"ephemeral"}));
+    cached.prompt_cache_key = Some("ignored".into());
+    cached.messages = vec![
+        message(Role::System, "Be concise"),
+        message(Role::Developer, "Use metric units"),
+        message(Role::User, "Weather?"),
+        Message {
+            role: Role::Assistant,
+            content: vec![],
+            tool_calls: vec![ToolCall {
+                id: "call-1".into(),
+                name: "weather".into(),
+                arguments: "{}".into(),
+            }],
+            tool_call_id: None,
+        },
+        Message {
+            tool_call_id: Some("call-1".into()),
+            ..message(Role::Tool, "sunny")
+        },
+    ];
+    cached.messages[1].content[0].cache_control = Some(marker.clone());
+    cached.messages[2].content[0].cache_control = Some(marker.clone());
+    cached.messages[4].content[0].cache_control = Some(marker.clone());
+    cached.messages[4].content.push(ContentPart {
+        content: Content::Image("https://example.com/map.png".into()),
+        cache_control: None,
+    });
+    for event in events(&fixture.provider, cached).await {
+        event.unwrap();
+    }
+    assert_eq!(
+        fixture.captured.lock().unwrap()[0].1,
+        json!({"model":"text","stream":true,"max_tokens":64000,"cache_control":{"type":"ephemeral"},
+            "system":[{"type":"text","text":"Be concise"},{"type":"text","text":"Use metric units","cache_control":marker}],
+            "messages":[
+                {"role":"user","content":[{"type":"text","text":"Weather?","cache_control":marker}]},
+                {"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"weather","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","cache_control":marker,
+                    "content":[{"type":"text","text":"sunny"},{"type":"image","source":{"type":"url","url":"https://example.com/map.png"}}]}]}]})
+    );
     fixture.cleanup().await;
 }
 

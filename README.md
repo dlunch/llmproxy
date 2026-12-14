@@ -171,7 +171,7 @@ Conversation history is resumed from a private temporary JSONL transcript, prese
 
 ### Anthropic API
 
-The proxy streams `https://api.anthropic.com/v1/messages` with the provider's key in `x-api-key` and `anthropic-version: 2026-10-21`, without a subprocess. Requests omit thinking, cache, and beta options. `max_tokens` defaults to 64,000 when the client sets no output limit. Native search uses the `web_search_20250305` server tool; when the server-side search loop pauses a turn, the proxy resends the request with the paused assistant content and continues the same client stream, summing usage across those requests. Upstream 400 and 413 messages are returned to the client as `invalid_request`; 401/403 map to `upstream_auth` and 429 to `quota_exceeded`. Submitted inference is not retried, and no quota windows are recorded.
+The proxy streams `https://api.anthropic.com/v1/messages` with the provider's key in `x-api-key` and `anthropic-version: 2026-10-21`, without a subprocess. Requests omit thinking and beta options, and cache only when the client asks (see [Prompt caching](#prompt-caching)). `max_tokens` defaults to 64,000 when the client sets no output limit. Native search uses the `web_search_20250305` server tool; when the server-side search loop pauses a turn, the proxy resends the request with the paused assistant content and continues the same client stream, summing usage across those requests. Upstream 400 and 413 messages are returned to the client as `invalid_request`; 401/403 map to `upstream_auth` and 429 to `quota_exceeded`. Submitted inference is not retried, and no quota windows are recorded.
 
 ## Requests
 
@@ -201,6 +201,16 @@ Inference ignores unknown fields, unsupported options, and unrecognized tool typ
 Codex and the Anthropic API support forced function selection and strict schemas. Claude Code treats forced choices as automatic and ignores `strict`. Only the Anthropic API forwards output limits and stop sequences. All three ignore `temperature` and `top_p`. Streaming failures never become successful terminal events; length-limited Responses use `response.incomplete`.
 
 Opaque reasoning items are not retained across requests. Function-call transport is covered by local fixtures, but equivalent reasoning context and live continuation across all Codex models have not been established.
+
+### Prompt caching
+
+The proxy enables prompt caching only through these client fields:
+
+- Top-level `cache_control` (for example `{"type":"ephemeral"}`) on either protocol. The Anthropic API receives it verbatim as its top-level `cache_control` (automatic caching).
+- `cache_control` on an individual content part, as in OpenRouter and LiteLLM, for example `{"type":"text","text":"...","cache_control":{"type":"ephemeral"}}`; in Responses, the same field on `input_text`, `input_image`, or `output_text` parts. The Anthropic API receives it on the corresponding content block. A marker on any part of a `tool` message or `function_call_output` is placed on the enclosing `tool_result` block. When any system or developer part carries a marker, `system` is sent as one text block per part instead of a single string joined with blank lines.
+- `prompt_cache_key` on either protocol. Codex receives it verbatim.
+
+Each provider ignores the fields it has no equivalent for: Codex ignores `cache_control`, the Anthropic API ignores `prompt_cache_key`, and Claude Code ignores both because the CLI places its own cache breakpoints. The proxy forwards `cache_control` values without validating them; the Anthropic API reports invalid values as `invalid_request`.
 
 ## Routing and extension points
 

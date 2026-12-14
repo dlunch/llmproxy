@@ -14,7 +14,7 @@ use super::{auth_json, credentials_need_refresh};
 
 use crate::{
     core::{
-        ContentPart, ErrorKind, EventStream, FinishReason, ImageRequest, InferenceRequest,
+        Content, ContentPart, ErrorKind, EventStream, FinishReason, ImageRequest, InferenceRequest,
         Provider, ProviderEvent, ProviderKind, ProxyError, Role, Tool, ToolChoice, Usage,
         WebSearchStatus,
     },
@@ -405,13 +405,13 @@ async fn check_response(
 fn content_parts(content: Vec<ContentPart>, text_type: &str) -> Value {
     content
         .into_iter()
-        .map(|part| match part {
-            ContentPart::Text(text) => {
+        .map(|part| match part.content {
+            Content::Text(text) => {
                 let mut part = json!({"type":text_type});
                 part["text"] = Value::String(text);
                 part
             }
-            ContentPart::Image(url) => {
+            Content::Image(url) => {
                 let mut part = json!({"type":"input_image"});
                 part["image_url"] = Value::String(url);
                 part
@@ -523,7 +523,12 @@ impl Provider for CodexProvider {
                 let mut item =
                     json!({"type":"function_call_output", "call_id":message.tool_call_id});
                 item["output"] = match message.content.as_mut_slice() {
-                    [ContentPart::Text(text)] => Value::String(std::mem::take(text)),
+                    [
+                        ContentPart {
+                            content: Content::Text(text),
+                            ..
+                        },
+                    ] => Value::String(std::mem::take(text)),
                     _ => content_parts(message.content, "input_text"),
                 };
                 input.push(item);
@@ -574,6 +579,9 @@ impl Provider for CodexProvider {
         body["input"] = Value::Array(input);
         body["tools"] = Value::Array(tools);
         body["tool_choice"] = tool_choice;
+        if let Some(key) = request.prompt_cache_key {
+            body["prompt_cache_key"] = Value::String(key);
+        }
         let response = tokio::select! {
             _ = cancellation.cancelled() => return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
             response = self.authenticated_request(&self.responses_url, &credentials)?

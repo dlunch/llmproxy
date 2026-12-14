@@ -5,8 +5,9 @@ use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
 use futures_util::StreamExt;
 use llmproxy::{
     core::{
-        ContentPart, ErrorKind, FinishReason, FunctionDefinition, InferenceRequest, Message,
-        Provider, ProviderEvent, ProviderKind, Role, Tool, ToolCall, ToolChoice, WebSearchStatus,
+        Content, ContentPart, ErrorKind, FinishReason, FunctionDefinition, InferenceRequest,
+        Message, Provider, ProviderEvent, ProviderKind, Role, Tool, ToolCall, ToolChoice,
+        WebSearchStatus,
     },
     providers::claude::{ClaudeAuth, ClaudeProvider},
     store::PgStore,
@@ -235,7 +236,10 @@ fn request(model: &str) -> InferenceRequest {
         model: model.into(),
         messages: vec![Message {
             role: Role::User,
-            content: vec![ContentPart::Text("hello".into())],
+            content: vec![ContentPart {
+                content: Content::Text("hello".into()),
+                cache_control: None,
+            }],
             tool_calls: vec![],
             tool_call_id: None,
         }],
@@ -245,6 +249,8 @@ fn request(model: &str) -> InferenceRequest {
         stop: vec![],
         tools: vec![],
         tool_choice: ToolChoice::Auto,
+        cache_control: None,
+        prompt_cache_key: None,
     }
 }
 
@@ -368,9 +374,10 @@ async fn subprocess_requires_successful_result_and_exit() {
 async fn parallel_function_handoff_preserves_calls_and_cumulative_search_usage() {
     let (dir, provider, pool) = fixture().await;
     let mut input = request("parallel");
-    input.messages[0]
-        .content
-        .push(ContentPart::Image("data:image/png;base64,AA==".into()));
+    input.messages[0].content.push(ContentPart {
+        content: Content::Image("data:image/png;base64,AA==".into()),
+        cache_control: None,
+    });
     input.tools = vec![Tool::WebSearch, function()];
     input.tool_choice = ToolChoice::Required;
     input.max_output_tokens = Some(512);
@@ -490,7 +497,10 @@ async fn history_keeps_function_calls_and_client_results_in_separate_roles() {
         0,
         Message {
             role: Role::System,
-            content: vec![ContentPart::Text("Use the supplied weather data.".into())],
+            content: vec![ContentPart {
+                content: Content::Text("Use the supplied weather data.".into()),
+                cache_control: None,
+            }],
             tool_calls: vec![],
             tool_call_id: None,
         },
@@ -508,8 +518,15 @@ async fn history_keeps_function_calls_and_client_results_in_separate_roles() {
     input.messages.push(Message {
         role: Role::Tool,
         content: vec![
-            ContentPart::Text("sunny".into()),
-            ContentPart::Image("https://example.com/map.png".into()),
+            // The CLI places its own cache breakpoints, so client markers are dropped.
+            ContentPart {
+                content: Content::Text("sunny".into()),
+                cache_control: Some(json!({"type":"ephemeral"})),
+            },
+            ContentPart {
+                content: Content::Image("https://example.com/map.png".into()),
+                cache_control: None,
+            },
         ],
         tool_calls: vec![],
         tool_call_id: Some("call-prior".into()),
@@ -730,7 +747,10 @@ async fn actual_cli_roundtrips_parallel_calls_against_a_local_messages_api() {
     for (id, result) in [("toolu_seoul", "sunny"), ("toolu_busan", "cloudy")] {
         followup.messages.push(Message {
             role: Role::Tool,
-            content: vec![ContentPart::Text(result.into())],
+            content: vec![ContentPart {
+                content: Content::Text(result.into()),
+                cache_control: None,
+            }],
             tool_calls: vec![],
             tool_call_id: Some(id.into()),
         });

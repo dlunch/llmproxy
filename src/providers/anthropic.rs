@@ -13,7 +13,7 @@ use tokio_util::{
 use super::parse_usage;
 use crate::{
     core::{
-        ContentPart, ErrorKind, EventStream, FinishReason, InferenceRequest, Provider,
+        Content, ContentPart, ErrorKind, EventStream, FinishReason, InferenceRequest, Provider,
         ProviderEvent, ProviderKind, ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
     },
     metrics::{Metrics, Stage},
@@ -51,9 +51,9 @@ impl AnthropicProvider {
 pub(super) fn system_text(content: Vec<ContentPart>) -> Result<String, ProxyError> {
     content
         .into_iter()
-        .map(|part| match part {
-            ContentPart::Text(text) => Ok(text),
-            ContentPart::Image(_) => Err(ProxyError::new(
+        .map(|part| match part.content {
+            Content::Text(text) => Ok(text),
+            Content::Image(_) => Err(ProxyError::new(
                 ErrorKind::InvalidRequest,
                 "System and developer messages must contain only text for Claude",
             )),
@@ -64,15 +64,15 @@ pub(super) fn system_text(content: Vec<ContentPart>) -> Result<String, ProxyErro
 pub(super) fn content_blocks(content: Vec<ContentPart>) -> Vec<Value> {
     let mut blocks = Vec::with_capacity(content.len());
     for part in content {
-        match part {
+        let mut block = match part.content {
             // The Messages API rejects empty text blocks.
-            ContentPart::Text(text) if text.is_empty() => continue,
-            ContentPart::Text(text) => {
+            Content::Text(text) if text.is_empty() => continue,
+            Content::Text(text) => {
                 let mut block = json!({"type":"text"});
                 block["text"] = Value::String(text);
-                blocks.push(block);
+                block
             }
-            ContentPart::Image(mut url) => {
+            Content::Image(mut url) => {
                 let mut block = json!({"type":"image"});
                 if let Some((media_type, data)) = url
                     .strip_prefix("data:")
@@ -85,9 +85,13 @@ pub(super) fn content_blocks(content: Vec<ContentPart>) -> Vec<Value> {
                     block["source"] = json!({"type":"url"});
                     block["source"]["url"] = Value::String(url);
                 }
-                blocks.push(block);
+                block
             }
+        };
+        if let Some(cache_control) = part.cache_control {
+            block["cache_control"] = cache_control;
         }
+        blocks.push(block);
     }
     blocks
 }
@@ -100,7 +104,16 @@ impl Provider for AnthropicProvider {
         request: InferenceRequest,
         cancellation: CancellationToken,
     ) -> Result<EventStream, ProxyError> {
+        // A breakpoint on a system part needs block form; otherwise the system prompt stays one string.
+        let system_cached = request.messages.iter().any(|message| {
+            matches!(message.role, Role::System | Role::Developer)
+                && message
+                    .content
+                    .iter()
+                    .any(|part| part.cache_control.is_some())
+        });
         let mut system = Vec::new();
+        let mut system_blocks = Vec::new();
         let mut conversation = Vec::<(&str, Vec<Value>)>::new();
         for mut message in request.messages {
             let role = match message.role {
@@ -111,7 +124,12 @@ impl Provider for AnthropicProvider {
                             "Anthropic requires system and developer messages before the conversation",
                         ));
                     }
-                    system.push(system_text(message.content)?);
+                    if system_cached {
+                        // Like LiteLLM and OpenRouter, each system part becomes its own text block.
+                        system_blocks.extend(content_blocks(message.content));
+                    } else {
+                        system.push(system_text(message.content)?);
+                    }
                     continue;
                 }
                 Role::Assistant => "assistant",
@@ -119,8 +137,19 @@ impl Provider for AnthropicProvider {
             };
             let mut blocks = if matches!(message.role, Role::Tool) {
                 let mut result = json!({"type":"tool_result","tool_use_id":message.tool_call_id});
+                // Clients mark tool output parts, but the breakpoint belongs on the tool_result block.
+                for part in &mut message.content {
+                    if let Some(cache_control) = part.cache_control.take() {
+                        result["cache_control"] = cache_control;
+                    }
+                }
                 result["content"] = match message.content.as_mut_slice() {
-                    [ContentPart::Text(text)] => Value::String(std::mem::take(text)),
+                    [
+                        ContentPart {
+                            content: Content::Text(text),
+                            ..
+                        },
+                    ] => Value::String(std::mem::take(text)),
                     _ => Value::Array(content_blocks(message.content)),
                 };
                 vec![result]
@@ -189,7 +218,12 @@ impl Provider for AnthropicProvider {
         let output_limit = request.max_output_tokens;
         let mut body = json!({"model":request.model, "stream":true,
             "max_tokens":output_limit.unwrap_or(DEFAULT_MAX_TOKENS)});
-        if !system.is_empty() {
+        if let Some(cache_control) = request.cache_control {
+            body["cache_control"] = cache_control;
+        }
+        if system_cached {
+            body["system"] = Value::Array(system_blocks);
+        } else if !system.is_empty() {
             body["system"] = Value::String(system.join("\n\n"));
         }
         body["messages"] = Value::Array(messages);

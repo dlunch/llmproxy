@@ -452,7 +452,7 @@ impl Provider for ClaudeProvider {
         })?;
         let mut system = Vec::new();
         let mut conversation = Vec::<(String, Vec<Value>)>::new();
-        for message in request.messages {
+        for mut message in request.messages {
             match message.role {
                 Role::System | Role::Developer => {
                     if !conversation.is_empty() {
@@ -469,6 +469,10 @@ impl Provider for ClaudeProvider {
                     } else {
                         "user"
                     };
+                    // The CLI places its own cache breakpoints.
+                    for part in &mut message.content {
+                        part.cache_control = None;
+                    }
                     let mut blocks = content_blocks(message.content);
                     if matches!(message.role, Role::Tool) {
                         let mut result =

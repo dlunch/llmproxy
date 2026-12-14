@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     core::{
-        ContentPart, ErrorKind, FunctionDefinition, ImageRequest, InferenceRequest, Message,
-        Principal, ProxyError, Role, Tool, ToolCall, ToolChoice,
+        Content, ContentPart, ErrorKind, FunctionDefinition, ImageRequest, InferenceRequest,
+        Message, Principal, ProxyError, Role, Tool, ToolCall, ToolChoice,
     },
     gateway::Gateway,
     metrics::{Metrics, Stage},
@@ -148,6 +148,8 @@ struct ChatRequest {
     tools: Option<Vec<Value>>,
     tool_choice: Option<Value>,
     web_search_options: Option<Value>,
+    cache_control: Option<Value>,
+    prompt_cache_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +163,8 @@ struct ResponsesRequest {
     top_p: Option<f64>,
     tools: Option<Vec<Value>>,
     tool_choice: Option<Value>,
+    cache_control: Option<Value>,
+    prompt_cache_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -225,12 +229,22 @@ fn content(
     responses: bool,
 ) -> Result<Vec<ContentPart>, ProxyError> {
     let parts = match value {
-        Value::String(text) => return Ok(vec![ContentPart::Text(text.clone())]),
+        Value::String(text) => {
+            return Ok(vec![ContentPart {
+                content: Content::Text(text.clone()),
+                cache_control: None,
+            }]);
+        }
         Value::Array(parts) => parts,
         _ => return Err(invalid("Expected text or a content array")),
     };
     let mut content = Vec::with_capacity(parts.len());
     for part in parts {
+        // Cloned rather than taken so the logged request body keeps the marker.
+        let cache_control = part
+            .get("cache_control")
+            .filter(|marker| !marker.is_null())
+            .cloned();
         let url = match (responses, role, part["type"].as_str()) {
             (false, _, Some("text"))
             | (true, _, Some("input_text"))
@@ -238,7 +252,10 @@ fn content(
                 let text = part["text"]
                     .as_str()
                     .ok_or_else(|| invalid("Expected text content"))?;
-                content.push(ContentPart::Text(text.to_owned()));
+                content.push(ContentPart {
+                    content: Content::Text(text.to_owned()),
+                    cache_control,
+                });
                 continue;
             }
             (false, Role::User, Some("image_url")) => part
@@ -260,7 +277,10 @@ fn content(
         {
             return Err(invalid("Expected an HTTPS or base64 image data URL"));
         }
-        content.push(ContentPart::Image(std::mem::take(url)));
+        content.push(ContentPart {
+            content: Content::Image(std::mem::take(url)),
+            cache_control,
+        });
     }
     Ok(content)
 }
@@ -494,6 +514,8 @@ async fn chat(
             temperature: body.temperature,
             top_p: body.top_p,
             stop,
+            cache_control: body.cache_control,
+            prompt_cache_key: body.prompt_cache_key,
         };
         validate(&request)?;
         let stream = state.gateway.execute(principal, request, started).await?;
@@ -534,7 +556,10 @@ async fn responses(
         let mut input = match request_body.get_mut("input") {
             Some(Value::String(text)) => vec![Message {
                 role: Role::User,
-                content: vec![ContentPart::Text(text.clone())],
+                content: vec![ContentPart {
+                    content: Content::Text(text.clone()),
+                    cache_control: None,
+                }],
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             }],
@@ -546,7 +571,10 @@ async fn responses(
                 0,
                 Message {
                     role: Role::System,
-                    content: vec![ContentPart::Text(instructions)],
+                    content: vec![ContentPart {
+                        content: Content::Text(instructions),
+                        cache_control: None,
+                    }],
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                 },
@@ -563,6 +591,8 @@ async fn responses(
             temperature: body.temperature,
             top_p: body.top_p,
             stop: Vec::new(),
+            cache_control: body.cache_control,
+            prompt_cache_key: body.prompt_cache_key,
         };
         validate(&request)?;
         let stream = state.gateway.execute(principal, request, started).await?;

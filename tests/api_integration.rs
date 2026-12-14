@@ -14,8 +14,9 @@ use http_body_util::BodyExt;
 use llmproxy::{
     api::{ApiState, router},
     core::{
-        ContentPart, ErrorKind, EventStream, FinishReason, ImageRequest, InferenceRequest, Message,
-        Provider, ProviderEvent, ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
+        Content, ContentPart, ErrorKind, EventStream, FinishReason, ImageRequest, InferenceRequest,
+        Message, Provider, ProviderEvent, ProxyError, Role, Tool, ToolChoice, Usage,
+        WebSearchStatus,
     },
     gateway::{ConfiguredPolicy, Gateway},
     metrics::Metrics,
@@ -77,7 +78,7 @@ impl Provider for FakeProvider {
         request: InferenceRequest,
         _: CancellationToken,
     ) -> Result<EventStream, ProxyError> {
-        let has_text = |message: &Message, expected: &str| matches!(message.content.as_slice(), [ContentPart::Text(text)] if text == expected);
+        let has_text = |message: &Message, expected: &str| matches!(message.content.as_slice(), [ContentPart { content: Content::Text(text), .. }] if text == expected);
         if request
             .messages
             .iter()
@@ -159,13 +160,31 @@ impl Provider for FakeProvider {
                         message
                             .content
                             .into_iter()
-                            .map(|part| match part {
-                                ContentPart::Text(text) => text,
-                                ContentPart::Image(url) => format!("[image:{}]", url.len()),
+                            .map(|part| {
+                                let content = match part.content {
+                                    Content::Text(text) => text,
+                                    Content::Image(url) => format!("[image:{}]", url.len()),
+                                };
+                                match part.cache_control {
+                                    Some(cache_control) => {
+                                        format!("{content}[cache:{cache_control}]")
+                                    }
+                                    None => content,
+                                }
                             })
                             .collect::<String>()
                     )
                 })
+                .chain(
+                    request
+                        .cache_control
+                        .map(|value| format!("cache_control:{value}")),
+                )
+                .chain(
+                    request
+                        .prompt_cache_key
+                        .map(|key| format!("prompt_cache_key:{key}")),
+                )
                 .collect(),
         );
         if benchmark {
@@ -750,6 +769,44 @@ async fn image_parts_keep_their_position_in_messages_and_function_results() {
             format!("user:[image:{}]forecast", url.len()),
             "assistant:".into(),
             format!("tool:sunny[image:{}]", result.len())
+        ]
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn prompt_cache_fields_reach_providers_from_both_protocols() {
+    let fixture = Fixture::new().await;
+    let (status, body) = fixture.post("/v1/chat/completions",json!({"model":"test",
+        "cache_control":{"type":"ephemeral"},"prompt_cache_key":"chat-key","messages":[
+        {"role":"system","content":[{"type":"text","text":"rules","cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+        {"role":"user","content":[{"type":"text","text":"hi"}]}
+    ]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        fixture.observed.lock().unwrap()[0],
+        [
+            r#"system:rules[cache:{"ttl":"1h","type":"ephemeral"}]"#,
+            "user:hi",
+            r#"cache_control:{"type":"ephemeral"}"#,
+            "prompt_cache_key:chat-key"
+        ]
+    );
+
+    let url = "https://example.com/map.png";
+    let (status, body) = fixture.post("/v1/responses",json!({"model":"test","prompt_cache_key":"responses-key","input":[
+        {"role":"user","content":[{"type":"input_image","image_url":url,"cache_control":{"type":"ephemeral"}},{"type":"input_text","text":"forecast"}]}
+    ]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        fixture.observed.lock().unwrap()[1],
+        [
+            format!(
+                r#"user:[image:{}][cache:{{"type":"ephemeral"}}]forecast"#,
+                url.len()
+            ),
+            "prompt_cache_key:responses-key".into()
         ]
     );
     fixture.cleanup().await;

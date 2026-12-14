@@ -45,7 +45,13 @@ pub struct Message {
     pub tool_call_id: Option<String>,
 }
 
-pub enum ContentPart {
+pub struct ContentPart {
+    pub content: Content,
+    /// Client-supplied prompt cache breakpoint, forwarded verbatim to providers that support it.
+    pub cache_control: Option<serde_json::Value>,
+}
+
+pub enum Content {
     Text(String),
     Image(String),
 }
@@ -67,6 +73,9 @@ pub struct InferenceRequest {
     pub stop: Vec<String>,
     pub tools: Vec<Tool>,
     pub tool_choice: ToolChoice,
+    /// Client-supplied automatic prompt caching, forwarded verbatim to providers that support it.
+    pub cache_control: Option<serde_json::Value>,
+    pub prompt_cache_key: Option<String>,
 }
 
 pub struct ImageRequest {

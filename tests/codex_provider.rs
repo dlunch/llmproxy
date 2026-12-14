@@ -80,9 +80,9 @@ async fn device_login_exchanges_code_and_refreshes_rotated_credentials() {
 use futures_util::StreamExt;
 use llmproxy::{
     core::{
-        ContentPart, ErrorKind, FinishReason, FunctionDefinition, ImageRequest, InferenceRequest,
-        Message, Provider, ProviderEvent, ProviderKind, Role, Tool, ToolCall, ToolChoice,
-        WebSearchStatus,
+        Content, ContentPart, ErrorKind, FinishReason, FunctionDefinition, ImageRequest,
+        InferenceRequest, Message, Provider, ProviderEvent, ProviderKind, Role, Tool, ToolCall,
+        ToolChoice, WebSearchStatus,
     },
     providers::codex::CodexProvider,
     store::PgStore,
@@ -100,25 +100,37 @@ fn request(model: &str) -> InferenceRequest {
         messages: vec![
             Message {
                 role: Role::Developer,
-                content: vec![ContentPart::Text("Be concise".into())],
+                content: vec![ContentPart {
+                    content: Content::Text("Be concise".into()),
+                    cache_control: None,
+                }],
                 tool_calls: vec![],
                 tool_call_id: None,
             },
             Message {
                 role: Role::User,
-                content: vec![ContentPart::Text("Hello".into())],
+                content: vec![ContentPart {
+                    content: Content::Text("Hello".into()),
+                    cache_control: None,
+                }],
                 tool_calls: vec![],
                 tool_call_id: None,
             },
             Message {
                 role: Role::Assistant,
-                content: vec![ContentPart::Text("Hello back".into())],
+                content: vec![ContentPart {
+                    content: Content::Text("Hello back".into()),
+                    cache_control: None,
+                }],
                 tool_calls: vec![],
                 tool_call_id: None,
             },
             Message {
                 role: Role::User,
-                content: vec![ContentPart::Text("Again".into())],
+                content: vec![ContentPart {
+                    content: Content::Text("Again".into()),
+                    cache_control: None,
+                }],
                 tool_calls: vec![],
                 tool_call_id: None,
             },
@@ -129,6 +141,8 @@ fn request(model: &str) -> InferenceRequest {
         stop: vec![],
         tools: vec![],
         tool_choice: ToolChoice::Auto,
+        cache_control: None,
+        prompt_cache_key: None,
     }
 }
 
@@ -219,6 +233,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
                 assert_eq!(body["tools"][1]["name"], "weather");
                 assert_eq!(body["tools"][1]["strict"], true);
                 assert_eq!(body["tool_choice"], json!({"type":"function","name":"weather"}));
+                assert_eq!(body["prompt_cache_key"], "conversation-1");
                 assert_eq!(body["input"][3]["content"], json!([{"type":"input_text","text":"Again"},{"type":"input_image","image_url":"https://example.com/map.png"}]));
                 assert_eq!(body["input"][4], json!({"type":"function_call","call_id":"previous-call","name":"weather","arguments":"{}"}));
                 assert_eq!(body["input"][5], json!({"type":"function_call_output","call_id":"previous-call","output":[{"type":"input_text","text":"sunny"},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}));
@@ -448,9 +463,10 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
             .any(|window| window.key == "codex_secondary" && window.remaining_fraction == 0.75)
     );
     let mut tool_request = request("tools");
-    tool_request.messages[3]
-        .content
-        .push(ContentPart::Image("https://example.com/map.png".into()));
+    tool_request.messages[3].content.push(ContentPart {
+        content: Content::Image("https://example.com/map.png".into()),
+        cache_control: None,
+    });
     tool_request.tools = vec![
         Tool::WebSearch,
         Tool::Function(FunctionDefinition {
@@ -461,6 +477,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
         }),
     ];
     tool_request.tool_choice = ToolChoice::Function("weather".into());
+    tool_request.prompt_cache_key = Some("conversation-1".into());
     tool_request.messages.push(Message {
         role: Role::Assistant,
         content: vec![],
@@ -474,8 +491,14 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
     tool_request.messages.push(Message {
         role: Role::Tool,
         content: vec![
-            ContentPart::Text("sunny".into()),
-            ContentPart::Image("data:image/png;base64,AA==".into()),
+            ContentPart {
+                content: Content::Text("sunny".into()),
+                cache_control: None,
+            },
+            ContentPart {
+                content: Content::Image("data:image/png;base64,AA==".into()),
+                cache_control: None,
+            },
         ],
         tool_calls: vec![],
         tool_call_id: Some("previous-call".into()),
