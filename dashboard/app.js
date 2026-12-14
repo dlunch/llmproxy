@@ -154,6 +154,8 @@ function showAuth(message = "") {
   document.getElementById("account-email").value = "";
   document.getElementById("token-metrics").hidden = true;
   document.getElementById("usage-token").replaceChildren(new Option("All tokens", ""));
+  document.getElementById("usage-provider").replaceChildren(new Option("All providers", ""));
+  document.getElementById("usage-model").replaceChildren(new Option("All models", ""));
   showMessage("auth-message", message);
   selectAuth("login");
 }
@@ -318,6 +320,16 @@ function renderOverview() {
   const charted = usageToken.value;
   usageToken.replaceChildren(new Option("All tokens", ""), ...tokens.map((token) => new Option(`${token.label}${token.revoked_at ? " · Revoked" : ""}`, token.id)));
   if (tokens.some((token) => token.id === charted)) usageToken.value = charted;
+  const usageProvider = document.getElementById("usage-provider");
+  const chartedProvider = usageProvider.value;
+  const providers = state.providers || [];
+  usageProvider.replaceChildren(new Option("All providers", ""), ...providers.map((provider) => new Option(provider.label, provider.id)));
+  if (providers.some((provider) => provider.id === chartedProvider)) usageProvider.value = chartedProvider;
+  const usageModel = document.getElementById("usage-model");
+  const chartedModel = usageModel.value;
+  const models = [...new Set((state.routing?.routes || []).filter((route) => !usageProvider.value || route.provider_id === usageProvider.value).map((route) => route.upstream_model))].sort();
+  usageModel.replaceChildren(new Option("All models", ""), ...models.map((model) => new Option(model, model)));
+  if (models.includes(chartedModel)) usageModel.value = chartedModel;
   const active = tokens.filter((token) => !token.revoked_at).length;
   document.getElementById("setup-tokens").textContent = active ? `Active API tokens: ${active}.` : "Create a token for your app.";
   const list = document.getElementById("overview-tokens");
@@ -341,6 +353,10 @@ async function loadUsage() {
   const query = new URLSearchParams({ granularity, time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone });
   const token = document.getElementById("usage-token").value;
   if (token) query.set("token_id", token);
+  for (const [name, id] of [["provider_id", "usage-provider"], ["upstream_model", "usage-model"]]) {
+    const value = document.getElementById(id).value;
+    if (value) query.set(name, value);
+  }
   chart.classList.add("loading");
   try {
     const buckets = await api(`/usage?${query}`);
@@ -802,6 +818,8 @@ async function reloadUsage() {
   catch (error) { if (error.name !== "AbortError" && epoch === state.epoch) showMessage("global-message", explain(error), true); }
 }
 document.getElementById("usage-token").addEventListener("change", reloadUsage);
+document.getElementById("usage-provider").addEventListener("change", () => { renderOverview(); reloadUsage(); });
+document.getElementById("usage-model").addEventListener("change", reloadUsage);
 for (const button of document.querySelectorAll("[data-granularity]")) {
   button.addEventListener("click", () => {
     for (const other of document.querySelectorAll("[data-granularity]")) other.setAttribute("aria-pressed", String(other === button));
@@ -906,6 +924,8 @@ document.getElementById("routing-form").addEventListener("submit", (event) => {
     state.routingDirty = false;
     renderRouting();
     renderOverview();
+    // Removing a route can reset the charted model.
+    reloadUsage();
     showMessage("routing-message", "Model routes saved.");
   });
 });

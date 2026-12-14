@@ -239,6 +239,8 @@ impl PgStore {
         &self,
         account_id: Uuid,
         token_id: Option<Uuid>,
+        provider_id: Option<&str>,
+        upstream_model: Option<&str>,
         granularity: UsageGranularity,
         time_zone: &str,
     ) -> Result<Vec<UsageBucket>, ProxyError> {
@@ -254,6 +256,7 @@ impl PgStore {
                 sum(input_tokens) AS input_tokens,sum(cached_tokens) AS cached_tokens,\
                 sum(output_tokens) AS output_tokens,sum(cost_usd) AS cost_usd \
                 FROM requests WHERE account_id=$1 AND ($2::uuid IS NULL OR api_token_id=$2) \
+                AND ($6::text IS NULL OR provider_id=$6) AND ($7::text IS NULL OR upstream_model=$7) \
                 AND started_at>=(SELECT min(start) FROM series) GROUP BY 1\
             ) \
             SELECT s.start,COALESCE(u.request_count,0) AS request_count,\
@@ -262,7 +265,7 @@ impl PgStore {
             FROM series s LEFT JOIN usage u ON u.start=s.start \
             WHERE $2::uuid IS NULL OR EXISTS(SELECT 1 FROM api_tokens WHERE id=$2 AND account_id=$1) \
             ORDER BY s.start")
-            .bind(account_id).bind(token_id).bind(unit).bind(time_zone).bind(count)
+            .bind(account_id).bind(token_id).bind(unit).bind(time_zone).bind(count).bind(provider_id).bind(upstream_model)
             .fetch_all(&self.pool).await
             .map_err(|error| {
                 // PostgreSQL validates the IANA zone name; an unknown one is invalid_parameter_value.

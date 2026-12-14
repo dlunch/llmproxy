@@ -1288,6 +1288,23 @@ async fn usage_series_buckets_by_local_time_and_fills_gaps() {
         .collect();
     assert_eq!(counts.iter().sum::<i64>(), 20);
     assert_eq!(counts.last(), Some(&20));
+    // Provider and model are plain account-scoped filters: unmatched values give empty buckets.
+    for (filter, total) in [
+        ("provider_id=usage&upstream_model=test", 30),
+        ("provider_id=other", 0),
+        ("upstream_model=other", 0),
+    ] {
+        let (status, body) =
+            series(format!("time_zone=Asia/Kolkata&granularity=day&{filter}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let sum: i64 = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bucket| bucket["input_tokens"].as_i64().unwrap())
+            .sum();
+        assert_eq!(sum, total, "{filter}");
+    }
     for (query, status, message) in [
         (
             format!(

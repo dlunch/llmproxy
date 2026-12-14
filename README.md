@@ -105,7 +105,7 @@ Authenticated endpoints are scoped to the signed-in account. Prefix each path be
 | `GET /api-tokens`, `POST /api-tokens` | List tokens; create with `{"label":"Laptop"}` |
 | `DELETE /api-tokens/{id}` | Revoke an inference token |
 | `GET /api-tokens/{id}/metrics` | Request outcomes, usage, and execution latency for that token |
-| `GET /usage?granularity={day,hour}&time_zone={IANA zone}[&token_id={id}]` | Usage per local day for the last 30 days or per local hour for the last 48 hours, for the account or one of its tokens |
+| `GET /usage?granularity={day,hour}&time_zone={IANA zone}[&token_id={id}][&provider_id={id}][&upstream_model={name}]` | Usage per local day for the last 30 days or per local hour for the last 48 hours, for the account, optionally narrowed to one of its tokens, a provider, or an upstream model |
 | `GET /providers`, `POST /providers` | List providers; register `{"kind":"codex","label":"Main"}` |
 | `GET /providers/{id}`, `PATCH /providers/{id}` | Read provider; update `label` or `enabled` |
 | `PUT /providers/{id}/api-key` | Store or replace an `anthropic` provider's key with `{"api_key":"..."}` |

@@ -633,6 +633,7 @@ button:active:not(:disabled),.button:active {
 
 .usage-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }
@@ -1744,11 +1745,11 @@ dialog>.muted {
     max-width: none;
   }
   .usage-controls {
-    flex-wrap: wrap;
     width: 100%;
   }
   .usage-controls select {
-    flex: 1;
+    /* A zero basis would keep every select on one line and collapse them. */
+    flex: 1 1 120px;
     max-width: none;
   }
   .metrics-grid {

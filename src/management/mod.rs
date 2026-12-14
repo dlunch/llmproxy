@@ -227,6 +227,8 @@ struct UsageQuery {
     granularity: UsageGranularity,
     time_zone: String,
     token_id: Option<Uuid>,
+    provider_id: Option<String>,
+    upstream_model: Option<String>,
 }
 
 async fn usage(
@@ -242,6 +244,8 @@ async fn usage(
             .usage_series(
                 account_id,
                 query.token_id,
+                query.provider_id.as_deref(),
+                query.upstream_model.as_deref(),
                 query.granularity,
                 &query.time_zone,
             )
