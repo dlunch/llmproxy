@@ -105,12 +105,13 @@ Authenticated endpoints are scoped to the signed-in account. Prefix each path be
 | `GET /api-tokens`, `POST /api-tokens` | List tokens; create with `{"label":"Laptop"}` |
 | `DELETE /api-tokens/{id}` | Revoke an inference token |
 | `GET /api-tokens/{id}/metrics` | Request outcomes, usage, and execution latency for that token |
+| `GET /usage?granularity={day,hour}&time_zone={IANA zone}[&token_id={id}]` | Usage per local day for the last 30 days or per local hour for the last 48 hours, for the account or one of its tokens |
 | `GET /providers`, `POST /providers` | List providers; register `{"kind":"codex","label":"Main"}` |
 | `GET /providers/{id}`, `PATCH /providers/{id}` | Read provider; update `label` or `enabled` |
 | `PUT /providers/{id}/api-key` | Store or replace an `anthropic` provider's key with `{"api_key":"..."}` |
 | `GET /routing`, `PUT /routing` | Read or atomically replace routing strategy and all model routes |
 
-API-token creation returns the plaintext `token` once. Store it securely; subsequent reads return only metadata. Multiple tokens can belong to one account, and revocation preserves request history and metrics. Token metrics sum reported input, cached input, and output tokens and known `cost_usd`, expose `missing_usage_requests`, and include cancelled or failed requests with usage. `mean_execution_latency_ms` averages the persisted request interval; it excludes client authentication and routing, unlike the end-to-end Prometheus request histogram.
+API-token creation returns the plaintext `token` once. Store it securely; subsequent reads return only metadata. Multiple tokens can belong to one account, and revocation preserves request history and metrics. Token metrics sum reported input, cached input, and output tokens and known `cost_usd`, expose `missing_usage_requests`, and include cancelled or failed requests with usage. The usage series buckets requests by start time in the given time zone, ends at the current bucket, and includes empty buckets; each bucket carries `start`, `request_count`, and the same token and cost sums as token metrics. `mean_execution_latency_ms` averages the persisted request interval; it excludes client authentication and routing, unlike the end-to-end Prometheus request histogram.
 
 For inference, send `Authorization: Bearer <token>` with every request. Missing, malformed, invalid, or revoked tokens return HTTP 401. Disabled accounts cannot use inference or management endpoints.
 

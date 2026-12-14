@@ -70,6 +70,13 @@
             <article class="summary-card"><p>Cost</p><strong id="summary-cost">—</strong><span>Reported by providers in USD</span></article>
             <article class="summary-card accent-card"><p>Connected providers</p><strong id="summary-providers">—</strong><span>Providers with saved credentials</span></article>
           </div>
+          <article class="panel usage-panel" aria-labelledby="usage-title">
+            <div class="panel-heading usage-heading"><h2 id="usage-title">Usage over time</h2><div class="usage-controls"><div class="segmented" role="group" aria-label="Interval"><button type="button" data-granularity="day" aria-pressed="true">Daily</button><button type="button" data-granularity="hour" aria-pressed="false">Hourly</button></div><label class="sr-only" for="usage-token">Token to chart</label><select id="usage-token"><option value="">All tokens</option></select></div></div>
+            <ul class="usage-legend"><li><span class="usage-key uncached" aria-hidden="true"></span>Uncached input</li><li><span class="usage-key cached" aria-hidden="true"></span>Cached input</li><li><span class="usage-key output" aria-hidden="true"></span>Output</li></ul>
+            <div id="usage-chart" class="usage-chart"></div>
+            <details class="usage-details"><summary>Show data table</summary><div id="usage-table" class="table-scroll"></div></details>
+            <p class="panel-note">Cached and uncached input together make up input tokens. Buckets follow your browser's time zone and cover the last 30 days or 48 hours.</p>
+          </article>
           <div class="overview-grid">
             <article class="panel"><div class="panel-heading"><h2>Get started</h2><span class="badge neutral">Account setup</span></div><div class="setup-list">
               <button type="button" class="setup-item" data-view="providers"><span class="step">1</span><span><strong>Connect a provider</strong><small id="setup-providers">Add a provider and sign in.</small></span><span aria-hidden="true">↗</span></button>

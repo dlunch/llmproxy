@@ -8,7 +8,10 @@ use std::{collections::HashSet, sync::Arc};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
+    extract::{
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware,
     routing::{delete, get, post, put},
@@ -25,6 +28,7 @@ use crate::{
         PgStore,
         management::{
             ManagedAccount, ManagedApiToken, ManagedProvider, RoutingConfiguration, TokenMetrics,
+            UsageBucket, UsageGranularity,
         },
     },
 };
@@ -62,6 +66,7 @@ pub fn router(state: ManagementState, dashboard_origin: Option<HeaderValue>) -> 
         .route("/api-tokens", get(api_tokens).post(create_api_token))
         .route("/api-tokens/{id}", delete(revoke_api_token))
         .route("/api-tokens/{id}/metrics", get(token_metrics))
+        .route("/usage", get(usage))
         .route("/providers", get(providers).post(register_provider))
         .route("/providers/{id}", get(provider).patch(update_provider))
         .route("/providers/{id}/api-key", put(save_api_key))
@@ -214,6 +219,34 @@ async fn token_metrics(
     Path(id): Path<Uuid>,
 ) -> Result<Json<TokenMetrics>, ProxyError> {
     Ok(Json(state.store.token_metrics(account_id, id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageQuery {
+    granularity: UsageGranularity,
+    time_zone: String,
+    token_id: Option<Uuid>,
+}
+
+async fn usage(
+    State(state): State<ManagementState>,
+    AccountId(account_id): AccountId,
+    query: Result<Query<UsageQuery>, QueryRejection>,
+) -> Result<Json<Vec<UsageBucket>>, ProxyError> {
+    let Query(query) =
+        query.map_err(|_| ProxyError::new(ErrorKind::InvalidRequest, "Invalid usage query"))?;
+    Ok(Json(
+        state
+            .store
+            .usage_series(
+                account_id,
+                query.token_id,
+                query.granularity,
+                &query.time_zone,
+            )
+            .await?,
+    ))
 }
 
 async fn providers(

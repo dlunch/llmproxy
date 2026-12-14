@@ -41,6 +41,23 @@ pub struct ManagedProvider {
     pub authenticated: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageGranularity {
+    Day,
+    Hour,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct UsageBucket {
+    pub start: DateTime<Utc>,
+    pub request_count: i64,
+    pub input_tokens: i64,
+    pub cached_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: f64,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingConfiguration {
@@ -215,6 +232,51 @@ impl PgStore {
             WHERE t.id=$1 AND t.account_id=$2 GROUP BY t.id")
             .bind(id).bind(account_id).fetch_optional(&self.pool).await?
             .ok_or_else(|| ProxyError::new(ErrorKind::NotFound, "API token not found"))
+    }
+
+    /// Usage buckets in `time_zone` ending at the current bucket: 30 days or 48 hours.
+    pub async fn usage_series(
+        &self,
+        account_id: Uuid,
+        token_id: Option<Uuid>,
+        granularity: UsageGranularity,
+        time_zone: &str,
+    ) -> Result<Vec<UsageBucket>, ProxyError> {
+        let (unit, count) = match granularity {
+            UsageGranularity::Day => ("day", 30),
+            UsageGranularity::Hour => ("hour", 48),
+        };
+        let buckets: Vec<UsageBucket> = sqlx::query_as("WITH series AS (\
+                SELECT generate_series(date_subtract(current_bucket,($5-1)*('1 '||$3)::interval,$4),current_bucket,('1 '||$3)::interval,$4) AS start \
+                FROM date_trunc($3,now(),$4) AS current_bucket\
+            ), usage AS (\
+                SELECT date_trunc($3,started_at,$4) AS start,count(*) AS request_count,\
+                sum(input_tokens) AS input_tokens,sum(cached_tokens) AS cached_tokens,\
+                sum(output_tokens) AS output_tokens,sum(cost_usd) AS cost_usd \
+                FROM requests WHERE account_id=$1 AND ($2::uuid IS NULL OR api_token_id=$2) \
+                AND started_at>=(SELECT min(start) FROM series) GROUP BY 1\
+            ) \
+            SELECT s.start,COALESCE(u.request_count,0) AS request_count,\
+            COALESCE(u.input_tokens,0)::bigint AS input_tokens,COALESCE(u.cached_tokens,0)::bigint AS cached_tokens,\
+            COALESCE(u.output_tokens,0)::bigint AS output_tokens,COALESCE(u.cost_usd,0) AS cost_usd \
+            FROM series s LEFT JOIN usage u ON u.start=s.start \
+            WHERE $2::uuid IS NULL OR EXISTS(SELECT 1 FROM api_tokens WHERE id=$2 AND account_id=$1) \
+            ORDER BY s.start")
+            .bind(account_id).bind(token_id).bind(unit).bind(time_zone).bind(count)
+            .fetch_all(&self.pool).await
+            .map_err(|error| {
+                // PostgreSQL validates the IANA zone name; an unknown one is invalid_parameter_value.
+                if error.as_database_error().and_then(|error| error.code()).as_deref() == Some("22023") {
+                    ProxyError::new(ErrorKind::InvalidRequest, "Invalid time zone")
+                } else {
+                    error.into()
+                }
+            })?;
+        // The series is never empty, so no rows means the token is not the account's.
+        if buckets.is_empty() {
+            return Err(ProxyError::new(ErrorKind::NotFound, "API token not found"));
+        }
+        Ok(buckets)
     }
 
     pub async fn managed_providers(

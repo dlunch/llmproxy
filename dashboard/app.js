@@ -6,11 +6,15 @@ const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "U
 const cents = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumSignificantDigits: 3 });
 const usd = (value) => (value > 0 && value < 0.01 ? cents : dollars).format(value);
 const dates = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" });
+const compact = new Intl.NumberFormat("en-US", { notation: "compact" });
+const days = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
+const hours = new Intl.DateTimeFormat("en-US", { hour: "numeric" });
+const dayHours = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric" });
 const viewNames = { overview: "Overview", tokens: "API tokens", providers: "Providers", routing: "Model routing", account: "Account" };
 const state = {
   apiUrl: "", epoch: 0, controller: new AbortController(), account: null,
   view: "overview", tokens: null, providers: null, routing: null,
-  metrics: new Map(), metricsVersion: 0, tokenVersion: 0, providerVersion: 0, routingVersion: 0,
+  metrics: new Map(), metricsVersion: 0, usage: null, usageVersion: 0, tokenVersion: 0, providerVersion: 0, routingVersion: 0,
   routingDirty: false, routeSequence: 0, oauth: null, authBusy: false,
 };
 
@@ -134,6 +138,7 @@ function showAuth(message = "") {
   state.account = null;
   state.tokens = state.providers = state.routing = null;
   state.metrics.clear();
+  state.usage = null;
   state.routingDirty = false;
   state.authBusy = false;
   document.getElementById("app").hidden = true;
@@ -144,10 +149,11 @@ function showAuth(message = "") {
     delete form.dataset.busy;
     for (const control of form.elements) control.disabled = false;
   }
-  for (const id of ["token-list", "provider-list", "route-list", "overview-tokens", "metrics-content", "metrics-token"]) document.getElementById(id).replaceChildren();
+  for (const id of ["token-list", "provider-list", "route-list", "overview-tokens", "metrics-content", "metrics-token", "usage-chart", "usage-table"]) document.getElementById(id).replaceChildren();
   for (const id of ["sidebar-label", "sidebar-email", "account-avatar", "account-created"]) document.getElementById(id).textContent = "";
   document.getElementById("account-email").value = "";
   document.getElementById("token-metrics").hidden = true;
+  document.getElementById("usage-token").replaceChildren(new Option("All tokens", ""));
   showMessage("auth-message", message);
   selectAuth("login");
 }
@@ -192,6 +198,7 @@ async function enterAccount(account) {
   state.account = account;
   state.tokens = state.providers = state.routing = null;
   state.metrics.clear();
+  state.usage = null;
   state.routingDirty = false;
   document.getElementById("auth-screen").hidden = true;
   document.getElementById("boot").hidden = true;
@@ -228,7 +235,7 @@ async function submit(form, messageId, work) {
 
 async function loadAll() {
   const epoch = state.epoch;
-  const results = await Promise.allSettled([loadTokens(), loadProviders(), loadRouting()]);
+  const results = await Promise.allSettled([loadTokens(), loadProviders(), loadRouting(), loadUsage()]);
   if (epoch !== state.epoch) return;
   const failure = results.find((result) => result.status === "rejected" && result.reason.name !== "AbortError");
   if (failure) showMessage("global-message", explain(failure.reason), true);
@@ -307,6 +314,10 @@ function renderOverview() {
   document.getElementById("summary-providers").textContent = state.providers ? numbers.format(state.providers.filter((provider) => provider.authenticated).length) : "—";
   document.getElementById("setup-providers").textContent = state.providers?.length ? `Providers connected and enabled: ${state.providers.filter((provider) => provider.authenticated && provider.enabled).length} of ${state.providers.length}.` : "Add a provider and sign in.";
   document.getElementById("setup-routes").textContent = state.routing?.routes.length ? `Saved routes: ${state.routing.routes.length}.` : "Map a model name to a provider.";
+  const usageToken = document.getElementById("usage-token");
+  const charted = usageToken.value;
+  usageToken.replaceChildren(new Option("All tokens", ""), ...tokens.map((token) => new Option(`${token.label}${token.revoked_at ? " · Revoked" : ""}`, token.id)));
+  if (tokens.some((token) => token.id === charted)) usageToken.value = charted;
   const active = tokens.filter((token) => !token.revoked_at).length;
   document.getElementById("setup-tokens").textContent = active ? `Active API tokens: ${active}.` : "Create a token for your app.";
   const list = document.getElementById("overview-tokens");
@@ -321,6 +332,88 @@ function renderOverview() {
     row.append(name, element("span", "", metric?.value ? `${numbers.format(metric.value.request_count)} req.` : metric?.error ? "Unavailable" : "Loading"));
     list.append(row);
   }
+}
+
+async function loadUsage() {
+  const version = ++state.usageVersion;
+  const chart = document.getElementById("usage-chart");
+  const granularity = document.querySelector("[data-granularity][aria-pressed=true]").dataset.granularity;
+  const query = new URLSearchParams({ granularity, time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+  const token = document.getElementById("usage-token").value;
+  if (token) query.set("token_id", token);
+  chart.classList.add("loading");
+  try {
+    const buckets = await api(`/usage?${query}`);
+    if (version !== state.usageVersion) return;
+    state.usage = { granularity, buckets };
+    renderUsage();
+  } finally {
+    if (version === state.usageVersion) chart.classList.remove("loading");
+  }
+}
+
+function renderUsage() {
+  const { granularity, buckets } = state.usage;
+  const daily = granularity === "day";
+  const highest = Math.max(...buckets.map((bucket) => bucket.input_tokens + bucket.output_tokens));
+  const magnitude = 10 ** Math.floor(Math.log10(Math.max(highest, 1)));
+  // Even multiples keep the midpoint tick a whole number.
+  const top = [2, 4, 6, 8, 10].map((factor) => factor * magnitude).find((value) => value >= highest);
+  const plot = element("div", "usage-plot");
+  plot.setAttribute("role", "img");
+  plot.setAttribute("aria-label", `Stacked columns of uncached input, cached input, and output tokens per ${daily ? "day for the last 30 days" : "hour for the last 48 hours"}. The data table below lists every ${daily ? "day" : "hour"}.`);
+  for (const fraction of [1, 0.5, 0]) {
+    const line = element("div", "usage-gridline");
+    line.style.bottom = `${fraction * 100}%`;
+    line.append(element("span", "usage-tick", compact.format(top * fraction)));
+    plot.append(line);
+  }
+  const columns = element("div", "usage-columns");
+  const tooltip = element("div", "usage-tooltip");
+  tooltip.hidden = true;
+  const rows = [];
+  buckets.forEach((bucket, index) => {
+    const start = new Date(bucket.start);
+    const title = (daily ? days : dayHours).format(start);
+    const column = element("div", "usage-column");
+    const bar = element("div", "usage-bar");
+    bar.style.height = `${(bucket.input_tokens + bucket.output_tokens) / top * 100}%`;
+    for (const [part, value] of [["uncached", bucket.input_tokens - bucket.cached_tokens], ["cached", bucket.cached_tokens], ["output", bucket.output_tokens]]) {
+      if (!value) continue;
+      const segment = element("span", `usage-segment ${part}`);
+      segment.style.flexGrow = value;
+      bar.append(segment);
+    }
+    column.append(bar);
+    if ((buckets.length - 1 - index) % (daily ? 7 : 12) === 0) column.append(element("span", `usage-label${index === buckets.length - 1 ? " end" : ""}`, (daily ? days : hours).format(start)));
+    column.addEventListener("pointerenter", () => {
+      const lines = [["uncached", "Uncached input", numbers.format(bucket.input_tokens - bucket.cached_tokens)], ["cached", "Cached input", numbers.format(bucket.cached_tokens)], ["output", "Output", numbers.format(bucket.output_tokens)], ["", "Requests", numbers.format(bucket.request_count)], ["", "Cost", usd(bucket.cost_usd)]].map(([part, name, value]) => {
+        const row = element("div", "usage-tooltip-row");
+        row.append(element("span", `usage-key ${part}`), element("b", "", value), name);
+        return row;
+      });
+      tooltip.replaceChildren(element("strong", "", title), ...lines);
+      tooltip.hidden = false;
+      const left = column.offsetLeft + column.offsetWidth / 2 - tooltip.offsetWidth / 2;
+      tooltip.style.left = `${Math.min(Math.max(left, 0), plot.clientWidth - tooltip.offsetWidth)}px`;
+    });
+    columns.append(column);
+    const row = element("tr");
+    row.append(element("td", "", title), ...[numbers.format(bucket.request_count), numbers.format(bucket.input_tokens), numbers.format(bucket.cached_tokens), numbers.format(bucket.output_tokens), usd(bucket.cost_usd)].map((value) => element("td", "table-number", value)));
+    rows.unshift(row);
+  });
+  columns.addEventListener("pointerleave", () => { tooltip.hidden = true; });
+  plot.append(columns, tooltip);
+  document.getElementById("usage-chart").replaceChildren(plot);
+  const header = element("tr");
+  for (const title of [daily ? "Day" : "Hour", "Requests", "Input tokens", "Cached input", "Output tokens", "Cost"]) header.append(element("th", "", title));
+  const head = element("thead");
+  head.append(header);
+  const body = element("tbody");
+  body.append(...rows);
+  const table = element("table");
+  table.append(head, body);
+  document.getElementById("usage-table").replaceChildren(table);
 }
 
 function renderTokens() {
@@ -703,6 +796,18 @@ document.getElementById("oauth-dialog").addEventListener("close", stopOAuth);
 document.getElementById("login-tab").addEventListener("click", () => selectAuth("login"));
 document.getElementById("signup-tab").addEventListener("click", () => selectAuth("signup"));
 document.getElementById("metrics-token").addEventListener("change", renderTokenMetrics);
+async function reloadUsage() {
+  const epoch = state.epoch;
+  try { await loadUsage(); }
+  catch (error) { if (error.name !== "AbortError" && epoch === state.epoch) showMessage("global-message", explain(error), true); }
+}
+document.getElementById("usage-token").addEventListener("change", reloadUsage);
+for (const button of document.querySelectorAll("[data-granularity]")) {
+  button.addEventListener("click", () => {
+    for (const other of document.querySelectorAll("[data-granularity]")) other.setAttribute("aria-pressed", String(other === button));
+    reloadUsage();
+  });
+}
 
 for (const [id, signup] of [["login-form", false], ["signup-form", true]]) {
   const form = document.getElementById(id);
@@ -843,7 +948,7 @@ document.getElementById("refresh-button").addEventListener("click", async (event
     else if (state.view === "routing") await Promise.all([loadProviders(), loadRouting()]);
     else if (state.view === "account") { state.account = await api("/account"); renderAccount(); }
     else {
-      const tasks = [loadTokens(), loadProviders()];
+      const tasks = [loadTokens(), loadProviders(), loadUsage()];
       if (!state.routingDirty) tasks.push(loadRouting());
       await Promise.all(tasks);
     }

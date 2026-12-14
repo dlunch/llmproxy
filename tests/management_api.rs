@@ -1177,3 +1177,143 @@ async fn anthropic_api_keys_are_write_only_and_kind_specific() {
     }
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to disposable PostgreSQL"]
+async fn usage_series_buckets_by_local_time_and_fills_gaps() {
+    let fixture = Fixture::new().await;
+    fixture
+        .signup("usage@example.com", &fixture.code().await)
+        .await;
+    fixture
+        .signup("foreign-usage@example.com", &fixture.code().await)
+        .await;
+    let cookie = fixture.login("usage@example.com").await;
+    let foreign_cookie = fixture.login("foreign-usage@example.com").await;
+    let mut tokens = Vec::new();
+    for cookie in [&cookie, &cookie, &foreign_cookie] {
+        let (status, _, token) = fixture
+            .request(
+                Method::POST,
+                "/management/api-tokens",
+                Some(cookie),
+                json!({"label":"usage"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{token}");
+        tokens.push(token["id"].as_str().unwrap().parse::<Uuid>().unwrap());
+    }
+    let account_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE email='usage@example.com'")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO provider_instances(id,account_id,kind,label) VALUES('usage',$1,'codex','Usage')")
+        .bind(account_id).execute(&fixture.pool).await.unwrap();
+    // Asia/Kolkata midnight is 18:30 UTC, so UTC day or hour buckets would merge these two requests.
+    let midnight: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT date_trunc('day',now(),'Asia/Kolkata')")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    for (token, offset, input, cached, output, cost) in [
+        (tokens[0], -1, 10, Some(4), 3, Some(0.5)),
+        (tokens[1], 1, 20, None, 5, None),
+    ] {
+        sqlx::query("INSERT INTO requests(id,account_id,api_token_id,requested_model,provider_id,upstream_model,started_at,deadline_at,outcome,input_tokens,cached_tokens,output_tokens,cost_usd) \
+            VALUES($1,$2,$3,'test','usage','test',$4,$4,'succeeded',$5,$6,$7,$8)")
+            .bind(Uuid::new_v4()).bind(account_id).bind(token)
+            .bind(midnight + chrono::Duration::minutes(offset))
+            .bind(input as i64).bind(cached).bind(output as i64).bind(cost)
+            .execute(&fixture.pool).await.unwrap();
+    }
+    let series = |query: String| {
+        let fixture = &fixture;
+        let cookie = &cookie;
+        async move {
+            let (status, _, body) = fixture
+                .request(
+                    Method::GET,
+                    &format!("/management/usage?{query}"),
+                    Some(cookie),
+                    Value::Null,
+                )
+                .await;
+            (status, body)
+        }
+    };
+    for (granularity, len, step) in [
+        ("day", 30, chrono::Duration::days(1)),
+        ("hour", 48, chrono::Duration::hours(1)),
+    ] {
+        let (status, body) =
+            series(format!("time_zone=Asia/Kolkata&granularity={granularity}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let buckets = body.as_array().unwrap();
+        assert_eq!(buckets.len(), len);
+        let at = |start: chrono::DateTime<chrono::Utc>| {
+            buckets
+                .iter()
+                .find(|bucket| {
+                    serde_json::from_value::<chrono::DateTime<chrono::Utc>>(bucket["start"].clone())
+                        .unwrap()
+                        == start
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            at(midnight - step),
+            &json!({"start":at(midnight - step)["start"],"request_count":1,"input_tokens":10,"cached_tokens":4,"output_tokens":3,"cost_usd":0.5})
+        );
+        assert_eq!(
+            at(midnight),
+            &json!({"start":at(midnight)["start"],"request_count":1,"input_tokens":20,"cached_tokens":0,"output_tokens":5,"cost_usd":0.0})
+        );
+        assert_eq!(
+            buckets[0],
+            json!({"start":buckets[0]["start"],"request_count":0,"input_tokens":0,"cached_tokens":0,"output_tokens":0,"cost_usd":0.0})
+        );
+    }
+    let (status, body) = series(format!(
+        "time_zone=Asia/Kolkata&granularity=day&token_id={}",
+        tokens[1]
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let counts: Vec<_> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bucket| bucket["input_tokens"].as_i64().unwrap())
+        .collect();
+    assert_eq!(counts.iter().sum::<i64>(), 20);
+    assert_eq!(counts.last(), Some(&20));
+    for (query, status, message) in [
+        (
+            format!(
+                "time_zone=Asia/Kolkata&granularity=day&token_id={}",
+                tokens[2]
+            ),
+            StatusCode::NOT_FOUND,
+            "API token not found",
+        ),
+        (
+            "time_zone=Asia/Kolkata&granularity=week".into(),
+            StatusCode::BAD_REQUEST,
+            "Invalid usage query",
+        ),
+        (
+            "time_zone=Mars/Olympus&granularity=day".into(),
+            StatusCode::BAD_REQUEST,
+            "Invalid time zone",
+        ),
+    ] {
+        let (actual, body) = series(query.clone()).await;
+        assert_eq!(
+            (actual, body["error"]["message"].as_str()),
+            (status, Some(message)),
+            "{query}"
+        );
+    }
+    fixture.cleanup().await;
+}
