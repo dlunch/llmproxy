@@ -106,7 +106,7 @@ else:
  if scenario=='pause':
   while not (capture/'release').exists(): time.sleep(0.01)
  if scenario=='truncated': sys.exit(0)
- emit({'type':'result','subtype':'success','is_error':False,'stop_reason':'end_turn','usage':{'input_tokens':2,'cache_read_input_tokens':3,'cache_creation_input_tokens':1,'output_tokens':4}})
+ emit({'type':'result','subtype':'success','is_error':False,'stop_reason':'end_turn','usage':{'input_tokens':2,'cache_read_input_tokens':3,'cache_creation_input_tokens':1,'output_tokens':4},'total_cost_usd':0.000458})
  sys.exit(7 if scenario=='nonzero' else 0)
 "#;
 
@@ -303,7 +303,12 @@ async fn subprocess_requires_successful_result_and_exit() {
             match event {
                 Ok(ProviderEvent::TextDelta(delta)) => text.push_str(&delta),
                 Ok(ProviderEvent::Usage(value)) => {
-                    usage = Some((value.input_tokens, value.output_tokens))
+                    usage = Some((
+                        value.input_tokens,
+                        value.cached_tokens,
+                        value.output_tokens,
+                        value.cost_usd,
+                    ))
                 }
                 Ok(ProviderEvent::Finished(FinishReason::Stop)) => finished = true,
                 Err(error) => {
@@ -340,7 +345,7 @@ async fn subprocess_requires_successful_result_and_exit() {
             assert_eq!(text, "hello");
             assert!(finished);
             assert!(!failed);
-            assert_eq!(usage, Some((6, 4)));
+            assert_eq!(usage, Some((6, 3, 4, Some(0.000458))));
             let after: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
                 "SELECT updated_at FROM provider_credentials WHERE provider_id='claude-main'",
             )
@@ -394,7 +399,14 @@ async fn parallel_function_handoff_preserves_calls_and_cumulative_search_usage()
                 name.unwrap(),
                 serde_json::from_str::<Value>(&arguments).unwrap(),
             )),
-            ProviderEvent::Usage(value) => usage = Some((value.input_tokens, value.output_tokens)),
+            ProviderEvent::Usage(value) => {
+                usage = Some((
+                    value.input_tokens,
+                    value.cached_tokens,
+                    value.output_tokens,
+                    value.cost_usd,
+                ))
+            }
             ProviderEvent::WebSearch {
                 id,
                 query,
@@ -433,7 +445,8 @@ async fn parallel_function_handoff_preserves_calls_and_cumulative_search_usage()
             )
         ]
     );
-    assert_eq!(usage, Some((35, 12)));
+    // The handoff kills Claude before its result, so no cost is reported.
+    assert_eq!(usage, Some((35, 2, 12, None)));
     assert!(search_started && search_completed && finished);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM provider_quota")

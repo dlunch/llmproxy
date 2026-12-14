@@ -65,7 +65,9 @@
           <div class="summary-grid">
             <article class="summary-card"><p>Total requests</p><strong id="summary-requests">—</strong><span>Requests admitted using API tokens</span></article>
             <article class="summary-card"><p>Input tokens</p><strong id="summary-input">—</strong><span>Recorded usage to date</span></article>
+            <article class="summary-card"><p>Cached input tokens</p><strong id="summary-cached">—</strong><span>Cache reads within input tokens</span></article>
             <article class="summary-card"><p>Output tokens</p><strong id="summary-output">—</strong><span>Recorded usage to date</span></article>
+            <article class="summary-card"><p>Cost</p><strong id="summary-cost">—</strong><span>Reported by providers in USD</span></article>
             <article class="summary-card accent-card"><p>Connected providers</p><strong id="summary-providers">—</strong><span>Providers with saved credentials</span></article>
           </div>
           <div class="overview-grid">
@@ -74,7 +76,7 @@
               <button type="button" class="setup-item" data-view="routing"><span class="step">2</span><span><strong>Set up model routing</strong><small id="setup-routes">Map a model name to a provider.</small></span><span aria-hidden="true">↗</span></button>
               <button type="button" class="setup-item" data-view="tokens"><span class="step">3</span><span><strong>Create an API token</strong><small id="setup-tokens">Create a token for your app.</small></span><span aria-hidden="true">↗</span></button>
             </div></article>
-            <article class="panel"><div class="panel-heading"><h2>Requests by token</h2><button type="button" class="text-button" data-view="tokens">View all →</button></div><div id="overview-tokens" class="compact-list"></div><p class="panel-note">Statistics cover admitted requests. Token totals exclude requests without reported usage.</p></article>
+            <article class="panel"><div class="panel-heading"><h2>Requests by token</h2><button type="button" class="text-button" data-view="tokens">View all →</button></div><div id="overview-tokens" class="compact-list"></div><p class="panel-note">Statistics cover admitted requests. Token totals exclude requests without reported usage. Cost covers only requests whose provider reports one.</p></article>
           </div>
         </section>
 

@@ -504,7 +504,7 @@ impl Provider for CodexProvider {
                 .filter(|data| !data.is_empty())
                 .ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Codex returned no image"))?;
             if let Some(usage) = image.usage {
-                yield ProviderEvent::Usage(Usage { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens });
+                yield ProviderEvent::Usage(Usage { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens, ..Usage::default() });
             }
             yield ProviderEvent::Image(data);
             yield ProviderEvent::Finished(FinishReason::Stop);
@@ -687,8 +687,12 @@ impl Provider for CodexProvider {
                                 if let Some(usage) = event["response"].get("usage").filter(|usage| !usage.is_null()) {
                                     let input_tokens = usage["input_tokens"].as_u64();
                                     let output_tokens = usage["output_tokens"].as_u64();
-                                    if let (Some(input_tokens), Some(output_tokens)) = (input_tokens, output_tokens) {
-                                        yield ProviderEvent::Usage(Usage { input_tokens, output_tokens });
+                                    let cached_tokens = match &usage["input_tokens_details"]["cached_tokens"] {
+                                        Value::Null => Some(0),
+                                        value => value.as_u64(),
+                                    };
+                                    if let (Some(input_tokens), Some(cached_tokens), Some(output_tokens)) = (input_tokens, cached_tokens, output_tokens) {
+                                        yield ProviderEvent::Usage(Usage { input_tokens, cached_tokens, output_tokens, cost_usd: None });
                                     } else {
                                         Err(ProxyError::new(ErrorKind::Upstream, "Invalid Codex usage"))?;
                                     }

@@ -58,6 +58,7 @@ impl Provider for FakeProvider {
             Ok(ProviderEvent::Usage(Usage {
                 input_tokens: 5,
                 output_tokens: 2,
+                ..Usage::default()
             })),
             Ok(ProviderEvent::Image(format!(
                 "{}:{}:{}:{}",
@@ -95,7 +96,7 @@ impl Provider for FakeProvider {
             tokio::time::sleep(Duration::from_millis(30)).await;
             return Ok(Box::pin(async_stream::stream! {
                 yield Ok(ProviderEvent::TextDelta(String::new()));
-                yield Ok(ProviderEvent::Usage(Usage { input_tokens: 1, output_tokens: 1 }));
+                yield Ok(ProviderEvent::Usage(Usage { input_tokens: 1, output_tokens: 1, ..Usage::default() }));
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 yield Ok(ProviderEvent::TextDelta("actual text".into()));
                 yield Ok(ProviderEvent::Finished(FinishReason::Stop));
@@ -240,7 +241,9 @@ impl Provider for FakeProvider {
             Ok(ProviderEvent::TextDelta("world".into())),
             Ok(ProviderEvent::Usage(Usage {
                 input_tokens: 5,
+                cached_tokens: 3,
                 output_tokens: 2,
+                cost_usd: None,
             })),
             if fail {
                 Err(ProxyError::new(
@@ -654,6 +657,7 @@ async fn authenticated_protocols_preserve_roles_and_account_usage() {
     assert_eq!(body["choices"][0]["message"]["content"], "hello world");
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
     assert_eq!(body["usage"]["total_tokens"], 7);
+    assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
     assert_eq!(
         fixture.observed.lock().unwrap()[0],
         [
@@ -677,6 +681,7 @@ async fn authenticated_protocols_preserve_roles_and_account_usage() {
     assert_eq!(body["output"][0]["status"], "incomplete");
     assert_eq!(body["output"][0]["content"][0]["text"], "hello world");
     assert_eq!(body["usage"]["input_tokens"], 5);
+    assert_eq!(body["usage"]["input_tokens_details"]["cached_tokens"], 3);
     assert_eq!(
         fixture.observed.lock().unwrap()[1],
         [

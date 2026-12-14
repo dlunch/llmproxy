@@ -55,7 +55,9 @@ impl Provider for FakeProvider {
             Ok(ProviderEvent::TextDelta(request.model)),
             Ok(ProviderEvent::Usage(Usage {
                 input_tokens: 10,
+                cached_tokens: 4,
                 output_tokens: 3,
+                cost_usd: Some(0.5),
             })),
             if fail {
                 Err(ProxyError::new(
@@ -1057,6 +1059,8 @@ async fn provider_configuration_atomic_routing_and_per_token_history() {
         assert_eq!(metrics["request_count"], count);
         assert_eq!(metrics["input_tokens"], count * 10);
         assert_eq!(metrics["output_tokens"], count * 3);
+        assert_eq!(metrics["cached_tokens"], count * 4);
+        assert_eq!(metrics["cost_usd"], f64::from(count) * 0.5);
         assert_eq!(
             metrics["succeeded_requests"],
             if index == 0 { 3 } else { 1 }

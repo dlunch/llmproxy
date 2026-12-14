@@ -1,6 +1,10 @@
 "use strict";
 
 const numbers = new Intl.NumberFormat("en-US");
+const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+// Sub-cent costs are common per request, so they keep three significant digits instead of rounding to $0.00.
+const cents = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumSignificantDigits: 3 });
+const usd = (value) => (value > 0 && value < 0.01 ? cents : dollars).format(value);
 const dates = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" });
 const viewNames = { overview: "Overview", tokens: "API tokens", providers: "Providers", routing: "Model routing", account: "Account" };
 const state = {
@@ -296,8 +300,9 @@ function renderOverview() {
   const tokens = state.tokens || [];
   const values = tokens.map((token) => state.metrics.get(token.id)?.value);
   const complete = state.tokens !== null && values.every(Boolean);
-  for (const [id, field] of [["summary-requests", "request_count"], ["summary-input", "input_tokens"], ["summary-output", "output_tokens"]]) {
-    document.getElementById(id).textContent = complete ? numbers.format(values.reduce((sum, value) => sum + value[field], 0)) : "—";
+  for (const [id, field] of [["summary-requests", "request_count"], ["summary-input", "input_tokens"], ["summary-cached", "cached_tokens"], ["summary-output", "output_tokens"], ["summary-cost", "cost_usd"]]) {
+    const total = complete ? values.reduce((sum, value) => sum + value[field], 0) : null;
+    document.getElementById(id).textContent = total === null ? "—" : field === "cost_usd" ? usd(total) : numbers.format(total);
   }
   document.getElementById("summary-providers").textContent = state.providers ? numbers.format(state.providers.filter((provider) => provider.authenticated).length) : "—";
   document.getElementById("setup-providers").textContent = state.providers?.length ? `Providers connected and enabled: ${state.providers.filter((provider) => provider.authenticated && provider.enabled).length} of ${state.providers.length}.` : "Add a provider and sign in.";
@@ -333,7 +338,7 @@ function renderTokens() {
   const table = element("table");
   const head = element("thead");
   const header = element("tr");
-  for (const title of ["Name / status", "Created", "Requests", "Input / output tokens", "Actions"]) header.append(element("th", "", title));
+  for (const title of ["Name / status", "Created", "Requests", "Input / cached / output tokens", "Cost", "Actions"]) header.append(element("th", "", title));
   head.append(header);
   const body = element("tbody");
   for (const token of [...state.tokens].reverse()) {
@@ -352,8 +357,9 @@ function renderTokens() {
     content.append(button, element("span", `badge ${token.revoked_at ? "neutral" : "success"}`, token.revoked_at ? "Revoked" : "Active"));
     name.append(content);
     const count = metric?.value ? numbers.format(metric.value.request_count) : metric?.error ? "Unavailable" : "…";
-    const usage = metric?.value ? `${numbers.format(metric.value.input_tokens)} / ${numbers.format(metric.value.output_tokens)}` : "—";
-    row.append(name, element("td", "muted", date(token.created_at)), element("td", "table-number", count), element("td", "table-number", usage));
+    const usage = metric?.value ? `${numbers.format(metric.value.input_tokens)} / ${numbers.format(metric.value.cached_tokens)} / ${numbers.format(metric.value.output_tokens)}` : "—";
+    const cost = metric?.value ? usd(metric.value.cost_usd) : "—";
+    row.append(name, element("td", "muted", date(token.created_at)), element("td", "table-number", count), element("td", "table-number", usage), element("td", "table-number", cost));
     const action = element("td");
     if (!token.revoked_at) {
       const revoke = element("button", "danger-button", "Revoke");
@@ -398,9 +404,9 @@ function renderTokenMetrics() {
   }
   const value = result.value;
   const grid = element("dl", "metrics-grid");
-  for (const [label, field] of [["Total requests", "request_count"], ["Succeeded", "succeeded_requests"], ["Running", "running_requests"], ["Input tokens", "input_tokens"], ["Output tokens", "output_tokens"], ["Average duration", "mean_execution_latency_ms"]]) {
+  for (const [label, field] of [["Total requests", "request_count"], ["Succeeded", "succeeded_requests"], ["Running", "running_requests"], ["Input tokens", "input_tokens"], ["Cached input tokens", "cached_tokens"], ["Output tokens", "output_tokens"], ["Cost", "cost_usd"], ["Average duration", "mean_execution_latency_ms"]]) {
     const item = element("div", "metric-item");
-    const formatted = field === "mean_execution_latency_ms" ? value[field] === null ? "—" : `${numbers.format(Math.round(value[field]))} ms` : numbers.format(value[field]);
+    const formatted = field === "mean_execution_latency_ms" ? value[field] === null ? "—" : `${numbers.format(Math.round(value[field]))} ms` : field === "cost_usd" ? usd(value[field]) : numbers.format(value[field]);
     item.append(element("dt", "", label), element("dd", "", formatted));
     grid.append(item);
   }

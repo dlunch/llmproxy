@@ -69,7 +69,9 @@ pub struct TokenMetrics {
     pub timed_out_requests: i64,
     pub interrupted_requests: i64,
     pub input_tokens: i64,
+    pub cached_tokens: i64,
     pub output_tokens: i64,
+    pub cost_usd: f64,
     pub missing_usage_requests: i64,
     pub mean_execution_latency_ms: Option<f64>,
     pub last_request_at: Option<DateTime<Utc>>,
@@ -204,7 +206,8 @@ impl PgStore {
             count(r.id) FILTER (WHERE r.outcome='cancelled') AS cancelled_requests,\
             count(r.id) FILTER (WHERE r.outcome='timed_out') AS timed_out_requests,\
             count(r.id) FILTER (WHERE r.outcome='interrupted') AS interrupted_requests,\
-            COALESCE(sum(r.input_tokens),0)::bigint AS input_tokens,COALESCE(sum(r.output_tokens),0)::bigint AS output_tokens,\
+            COALESCE(sum(r.input_tokens),0)::bigint AS input_tokens,COALESCE(sum(r.cached_tokens),0)::bigint AS cached_tokens,\
+            COALESCE(sum(r.output_tokens),0)::bigint AS output_tokens,COALESCE(sum(r.cost_usd),0) AS cost_usd,\
             count(r.id) FILTER (WHERE r.input_tokens IS NULL OR r.output_tokens IS NULL) AS missing_usage_requests,\
             avg(extract(epoch FROM (r.finished_at-r.started_at))*1000)::double precision AS mean_execution_latency_ms,\
             max(r.started_at) AS last_request_at \

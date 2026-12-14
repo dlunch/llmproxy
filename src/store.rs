@@ -100,19 +100,22 @@ impl PgStore {
     ) -> Result<(), ProxyError> {
         let counts = usage
             .map(|usage| {
+                let count = |value: u64| {
+                    i64::try_from(value).map_err(|_| {
+                        ProxyError::new(ErrorKind::Upstream, "Invalid upstream token count")
+                    })
+                };
                 Ok::<_, ProxyError>((
-                    i64::try_from(usage.input_tokens).map_err(|_| {
-                        ProxyError::new(ErrorKind::Upstream, "Invalid upstream token count")
-                    })?,
-                    i64::try_from(usage.output_tokens).map_err(|_| {
-                        ProxyError::new(ErrorKind::Upstream, "Invalid upstream token count")
-                    })?,
+                    count(usage.input_tokens)?,
+                    count(usage.cached_tokens)?,
+                    count(usage.output_tokens)?,
                 ))
             })
             .transpose()?;
-        let result = sqlx::query("UPDATE requests SET outcome=$2,error_kind=$3,input_tokens=$4,output_tokens=$5,finished_at=now() WHERE id=$1 AND outcome='running'")
+        let result = sqlx::query("UPDATE requests SET outcome=$2,error_kind=$3,input_tokens=$4,cached_tokens=$5,output_tokens=$6,cost_usd=$7,finished_at=now() WHERE id=$1 AND outcome='running'")
             .bind(id).bind(outcome).bind(error.map(ErrorKind::as_str))
-            .bind(counts.map(|c| c.0)).bind(counts.map(|c| c.1))
+            .bind(counts.map(|c| c.0)).bind(counts.map(|c| c.1)).bind(counts.map(|c| c.2))
+            .bind(usage.and_then(|usage| usage.cost_usd))
             .execute(&self.pool).await?;
         if result.rows_affected() == 0 {
             return Err(ProxyError::new(

@@ -109,16 +109,21 @@ pub(crate) fn parse_usage(value: &Value) -> Result<Option<Usage>, ProxyError> {
     let invalid = || ProxyError::new(ErrorKind::Upstream, "Invalid Anthropic usage");
     let input = value["input_tokens"].as_u64().ok_or_else(invalid)?;
     let output = value["output_tokens"].as_u64().ok_or_else(invalid)?;
-    let mut total = input;
-    for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
-        if let Some(value) = value.get(key).filter(|value| !value.is_null()) {
-            total = total
-                .checked_add(value.as_u64().ok_or_else(invalid)?)
-                .ok_or_else(invalid)?;
+    let [cached, created] = ["cache_read_input_tokens", "cache_creation_input_tokens"].map(|key| {
+        match value.get(key) {
+            None | Some(Value::Null) => Ok(0),
+            Some(value) => value.as_u64().ok_or_else(invalid),
         }
-    }
+    });
+    let (cached, created) = (cached?, created?);
+    let total = input
+        .checked_add(cached)
+        .and_then(|total| total.checked_add(created))
+        .ok_or_else(invalid)?;
     Ok(Some(Usage {
         input_tokens: total,
+        cached_tokens: cached,
         output_tokens: output,
+        cost_usd: None,
     }))
 }

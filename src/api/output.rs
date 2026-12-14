@@ -348,10 +348,10 @@ fn chat_finish(reason: &FinishReason) -> &'static str {
 fn usage_value(usage: Option<&Usage>, responses: bool) -> Value {
     match usage {
         Some(usage) if responses => {
-            json!({"input_tokens":usage.input_tokens,"output_tokens":usage.output_tokens,"total_tokens":usage.input_tokens.saturating_add(usage.output_tokens)})
+            json!({"input_tokens":usage.input_tokens,"input_tokens_details":{"cached_tokens":usage.cached_tokens},"output_tokens":usage.output_tokens,"total_tokens":usage.input_tokens.saturating_add(usage.output_tokens)})
         }
         Some(usage) => {
-            json!({"prompt_tokens":usage.input_tokens,"completion_tokens":usage.output_tokens,"total_tokens":usage.input_tokens.saturating_add(usage.output_tokens)})
+            json!({"prompt_tokens":usage.input_tokens,"prompt_tokens_details":{"cached_tokens":usage.cached_tokens},"completion_tokens":usage.output_tokens,"total_tokens":usage.input_tokens.saturating_add(usage.output_tokens)})
         }
         None => Value::Null,
     }

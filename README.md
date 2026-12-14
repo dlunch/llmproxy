@@ -110,7 +110,7 @@ Authenticated endpoints are scoped to the signed-in account. Prefix each path be
 | `PUT /providers/{id}/api-key` | Store or replace an `anthropic` provider's key with `{"api_key":"..."}` |
 | `GET /routing`, `PUT /routing` | Read or atomically replace routing strategy and all model routes |
 
-API-token creation returns the plaintext `token` once. Store it securely; subsequent reads return only metadata. Multiple tokens can belong to one account, and revocation preserves request history and metrics. Token metrics sum reported usage, expose `missing_usage_requests`, and include cancelled or failed requests with usage. `mean_execution_latency_ms` averages the persisted request interval; it excludes client authentication and routing, unlike the end-to-end Prometheus request histogram.
+API-token creation returns the plaintext `token` once. Store it securely; subsequent reads return only metadata. Multiple tokens can belong to one account, and revocation preserves request history and metrics. Token metrics sum reported input, cached input, and output tokens and known `cost_usd`, expose `missing_usage_requests`, and include cancelled or failed requests with usage. `mean_execution_latency_ms` averages the persisted request interval; it excludes client authentication and routing, unlike the end-to-end Prometheus request histogram.
 
 For inference, send `Authorization: Bearer <token>` with every request. Missing, malformed, invalid, or revoked tokens return HTTP 401. Disabled accounts cannot use inference or management endpoints.
 
@@ -209,29 +209,30 @@ The configured policy matches model aliases exactly and excludes exhausted fresh
 
 ## Records, logs, and metrics
 
-New requests record account ID, API-token ID, model/provider selection, timestamps, outcome, and nullable input/output token counts. There is no separate audit ledger. PostgreSQL does **not** store prompts, responses, function definitions, or tool results. Usage missing from a provider stays null, including interrupted work.
+New requests record account ID, API-token ID, model/provider selection, timestamps, outcome, nullable input, cached input, and output token counts, and a nullable USD cost, recorded only when the provider reports one, as Claude Code does. Cached input tokens are cache reads and are included in input tokens. There is no separate audit ledger. PostgreSQL does **not** store prompts, responses, function definitions, or tool results. Usage missing from a provider stays null, including interrupted work.
 
 ```sql
 SELECT account_id, count(*) AS requests,
-       sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens
+       sum(input_tokens) AS input_tokens, sum(cached_tokens) AS cached_tokens,
+       sum(output_tokens) AS output_tokens, sum(cost_usd) AS cost_usd
 FROM requests GROUP BY account_id;
 
 SELECT provider_id, request_count, succeeded_requests, failed_requests,
        cancelled_requests, timed_out_requests, interrupted_requests,
-       input_tokens, output_tokens, missing_usage_requests,
-       mean_latency_ms, last_request_at
+       input_tokens, cached_tokens, output_tokens, cost_usd,
+       missing_usage_requests, mean_latency_ms, last_request_at
 FROM provider_statistics
 WHERE account_id = '11111111-1111-4111-8111-111111111111'
 ORDER BY provider_id;
 
 SELECT id, requested_model, provider_id, started_at, finished_at,
-       outcome, input_tokens, output_tokens
+       outcome, input_tokens, cached_tokens, output_tokens, cost_usd
 FROM requests
 WHERE account_id = '11111111-1111-4111-8111-111111111111'
 ORDER BY started_at DESC;
 ```
 
-`provider_statistics` derives per-instance statistics from request records, including instances with no requests. Token totals sum only reported usage and stay null if no usage is known; `missing_usage_requests` exposes unreported usage. Latency averages finished requests in milliseconds. The view also exposes `running_requests`.
+`provider_statistics` derives per-instance statistics from request records, including instances with no requests. Token and cost totals sum only known values and stay null if none are known; requests recorded before cached-token and cost tracking have neither; `missing_usage_requests` exposes unreported usage. Latency averages finished requests in milliseconds. The view also exposes `running_requests`.
 
 Routing reads stored `input_tokens`/`output_tokens` totals on `accounts` and `provider_instances`, avoiding a history scan on every request. A database trigger updates both totals atomically with request usage changes, including reported usage on failed or cancelled requests. Unknown usage contributes zero to routing totals while remaining null in request records. Counter updates briefly serialize completions for the same account. The usage-totals migration initializes existing data while holding a request writer lock; it does not discard history. Treat these totals as database-maintained fields.
 

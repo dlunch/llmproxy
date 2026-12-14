@@ -69,7 +69,7 @@ impl Provider for FakeProvider {
         } else if matches!(text.as_str(), "pause" | "usage-then-wait") {
             let wait = text == "usage-then-wait";
             Ok(Box::pin(async_stream::stream! {
-                yield Ok(ProviderEvent::Usage(Usage { input_tokens: 1, output_tokens: 1 }));
+                yield Ok(ProviderEvent::Usage(Usage { input_tokens: 1, output_tokens: 1, ..Usage::default() }));
                 if wait { std::future::pending::<()>().await; }
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 yield Ok(ProviderEvent::Finished(FinishReason::Stop));
@@ -79,14 +79,18 @@ impl Provider for FakeProvider {
                 ProviderEvent::Usage(Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Usage::default()
                 }),
             )])))
         } else {
+            let cost_usd = (request.model == "foreign").then_some(0.25);
             Ok(Box::pin(futures_util::stream::iter([
                 Ok(ProviderEvent::TextDelta(request.model)),
                 Ok(ProviderEvent::Usage(Usage {
                     input_tokens: 3,
+                    cached_tokens: 1,
                     output_tokens: 2,
+                    cost_usd,
                 })),
                 Ok(ProviderEvent::Finished(FinishReason::Stop)),
             ])))
@@ -300,10 +304,11 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
         account_id: other_account,
         token_id: other_token,
     }, removed, std::time::Instant::now()).await, Err(error) if matches!(error.kind, llmproxy::core::ErrorKind::ModelNotFound)));
-    for (id, owner) in [
-        (&a, account_id),
-        (&b, account_id),
-        (&foreign, other_account),
+    for (id, owner, cost) in [
+        // Only "foreign" reports a cost.
+        (&a, account_id, None),
+        (&b, account_id, None),
+        (&foreign, other_account, Some(0.25)),
     ] {
         let stats: (Uuid,i64,i64,Option<i64>,Option<i64>,i64,Option<f64>) = sqlx::query_as(
             "SELECT account_id,request_count,succeeded_requests,input_tokens::bigint,output_tokens::bigint,missing_usage_requests,mean_latency_ms FROM provider_statistics WHERE provider_id=$1")
@@ -312,6 +317,14 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
             (stats.0, stats.1, stats.2, stats.3, stats.4, stats.5),
             (owner, 1, 1, Some(3), Some(2), 0)
         );
+        let usage: (Option<i64>, Option<f64>) = sqlx::query_as(
+            "SELECT cached_tokens::bigint,cost_usd FROM provider_statistics WHERE provider_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(usage, (Some(1), cost));
         assert!(stats.6.is_some_and(|latency| latency >= 0.0));
     }
     store
@@ -907,6 +920,7 @@ async fn usage_migration_and_mutations_preserve_atomic_totals() {
     let usage = Usage {
         input_tokens: 3,
         output_tokens: 5,
+        ..Usage::default()
     };
     let (first, second) = tokio::join!(
         store.finish_request(running, "cancelled", None, Some(&usage)),
@@ -968,7 +982,8 @@ async fn usage_migration_and_mutations_preserve_atomic_totals() {
                 None,
                 Some(&Usage {
                     input_tokens: 1,
-                    output_tokens: 1
+                    output_tokens: 1,
+                    ..Usage::default()
                 })
             )
             .await

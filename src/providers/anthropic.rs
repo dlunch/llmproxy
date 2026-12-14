@@ -385,10 +385,7 @@ impl Turn {
             tool_calls: 0,
             pending_searches: Vec::new(),
             message_usage: Value::Null,
-            usage: Usage {
-                input_tokens: 0,
-                output_tokens: 0,
-            },
+            usage: Usage::default(),
             stop_reason: None,
             stopped: false,
         }
@@ -602,6 +599,10 @@ impl Turn {
                 if let Some(message) = parse_usage(&self.message_usage.take())? {
                     self.usage.input_tokens =
                         self.usage.input_tokens.saturating_add(message.input_tokens);
+                    self.usage.cached_tokens = self
+                        .usage
+                        .cached_tokens
+                        .saturating_add(message.cached_tokens);
                     self.usage.output_tokens = self
                         .usage
                         .output_tokens
@@ -609,7 +610,9 @@ impl Turn {
                     // The gateway keeps the latest usage, so tokens billed before a failed resume are recorded.
                     events.push(ProviderEvent::Usage(Usage {
                         input_tokens: self.usage.input_tokens,
+                        cached_tokens: self.usage.cached_tokens,
                         output_tokens: self.usage.output_tokens,
+                        cost_usd: None,
                     }));
                 }
                 self.stopped = true;

@@ -259,7 +259,7 @@ async fn maps_requests_and_streams_text_and_function_calls() {
     let mut text = events(provider, request("text")).await.into_iter();
     assert!(matches!(text.next(), Some(Ok(ProviderEvent::TextDelta(text))) if text == "안녕🙂"));
     assert!(
-        matches!(text.next(), Some(Ok(ProviderEvent::Usage(usage))) if usage.input_tokens == 15 && usage.output_tokens == 7)
+        matches!(text.next(), Some(Ok(ProviderEvent::Usage(usage))) if usage.input_tokens == 15 && usage.cached_tokens == 3 && usage.output_tokens == 7)
     );
     assert!(matches!(
         text.next(),
@@ -427,7 +427,9 @@ async fn resumes_paused_web_search_with_citations() {
                 start_index,
                 end_index,
             } => citations.push((url, title, start_index, end_index)),
-            ProviderEvent::Usage(value) => usage.push((value.input_tokens, value.output_tokens)),
+            ProviderEvent::Usage(value) => {
+                usage.push((value.input_tokens, value.cached_tokens, value.output_tokens))
+            }
             ProviderEvent::Finished(reason) => {
                 assert!(matches!(reason, FinishReason::Stop));
                 finished = true;
@@ -445,7 +447,7 @@ async fn resumes_paused_web_search_with_citations() {
         [("https://rust-lang.org".to_owned(), "Rust".to_owned(), 2, 8)]
     );
     // The paused message's delta replaces input but keeps the cache counts; usage accumulates per request.
-    assert_eq!(usage, [(25, 5), (25 + 15, 5 + 4)]);
+    assert_eq!(usage, [(25, 3, 5), (25 + 15, 3 + 3, 5 + 4)]);
     {
         let captured = captured.lock().unwrap();
         assert_eq!(captured.len(), 2);

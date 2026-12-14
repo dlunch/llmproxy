@@ -66,6 +66,7 @@ const { chromium } = require("playwright");
     assert.equal(await page.locator("#token-list img").count(), 0);
     await page.locator("#metrics-token").selectOption(tokens[0].id);
     await page.waitForFunction(() => document.querySelector("#metrics-content .metric-item dd")?.textContent === "0");
+    assert.equal(await page.locator("#metrics-content .metric-item", { hasText: "Cost" }).locator("dd").textContent(), "$0.00");
     assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
 
     await page.locator('nav [data-view="providers"]').click();
@@ -223,6 +224,8 @@ const { chromium } = require("playwright");
     await page.reload();
     await page.locator("#app").waitFor({ state: "visible" });
     await page.waitForFunction(() => document.getElementById("summary-requests").textContent === "0");
+    assert.equal(await page.locator("#summary-cached").textContent(), "0");
+    assert.equal(await page.locator("#summary-cost").textContent(), "$0.00");
     if (screenshots) await page.screenshot({ path: `${screenshots}/overview.png`, fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));

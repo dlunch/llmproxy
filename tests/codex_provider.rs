@@ -250,7 +250,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
                     .body(axum::body::Body::from_stream(output)).unwrap();
             }
             let ending = match body["model"].as_str().unwrap() {
-                "ok" => "data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"primary\":{\"used_percent\":100,\"reset_at\":2000000000},\"secondary\":{\"used_percent\":25,\"reset_at\":2000001000}}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":2}}}\n\n".to_string(),
+                "ok" => "data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"primary\":{\"used_percent\":100,\"reset_at\":2000000000},\"secondary\":{\"used_percent\":25,\"reset_at\":2000001000}}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens\":2}}}\n\n".to_string(),
                 "eof" => String::new(),
                 "bad-json" => "data: {invalid}\n\n".into(),
                 "failed" => "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"SECRET\"},\"usage\":{\"input_tokens\":9,\"output_tokens\":1}}}\n\n".into(),
@@ -313,7 +313,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
             matches!(stream.next().await.unwrap().unwrap(), ProviderEvent::TextDelta(text) if text == "안녕")
         );
         assert!(
-            matches!(stream.next().await.unwrap().unwrap(), ProviderEvent::Usage(usage) if usage.input_tokens == 9 && usage.output_tokens == 2)
+            matches!(stream.next().await.unwrap().unwrap(), ProviderEvent::Usage(usage) if usage.input_tokens == 9 && usage.cached_tokens == 4 && usage.output_tokens == 2)
         );
         assert!(matches!(
             stream.next().await.unwrap().unwrap(),

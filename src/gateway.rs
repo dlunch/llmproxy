@@ -16,7 +16,7 @@ pub use crate::store::{ProviderState, QuotaWindow};
 use crate::{
     core::{
         ErrorKind, EventStream, ImageRequest, InferenceRequest, Principal, Provider, ProviderEvent,
-        ProviderKind, ProxyError, RoutingContext, RoutingStrategy, Usage,
+        ProviderKind, ProxyError, RoutingContext, RoutingStrategy,
     },
     metrics::{Metrics, Stage},
     store::{NewRequest, PgStore},
@@ -272,10 +272,13 @@ impl Gateway {
                     match &event {
                         ProviderEvent::Finished(_) => return Ok(event),
                         ProviderEvent::Usage(value) => {
-                            if value.input_tokens > i64::MAX as u64 || value.output_tokens > i64::MAX as u64 {
+                            if value.input_tokens > i64::MAX as u64 || value.cached_tokens > i64::MAX as u64 || value.output_tokens > i64::MAX as u64 {
                                 return Err(ProxyError::new(ErrorKind::Upstream, "Invalid upstream token count"));
                             }
-                            usage = Some(Usage { input_tokens: value.input_tokens, output_tokens: value.output_tokens });
+                            if value.cost_usd.is_some_and(|cost| !cost.is_finite() || cost < 0.0) {
+                                return Err(ProxyError::new(ErrorKind::Upstream, "Invalid upstream cost"));
+                            }
+                            usage = Some(*value);
                         }
                         ProviderEvent::ToolCallDelta { id, name, arguments, .. } => {
                             output_bytes = output_bytes.saturating_add(arguments.len())

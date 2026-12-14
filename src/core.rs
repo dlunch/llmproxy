@@ -110,9 +110,14 @@ pub enum WebSearchStatus {
     Completed,
 }
 
+#[derive(Clone, Copy, Default)]
 pub struct Usage {
     pub input_tokens: u64,
+    /// Cache-read input tokens, already counted in `input_tokens`.
+    pub cached_tokens: u64,
     pub output_tokens: u64,
+    /// Cost reported by the provider itself.
+    pub cost_usd: Option<f64>,
 }
 
 pub enum FinishReason {

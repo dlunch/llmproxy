@@ -724,10 +724,12 @@ impl Provider for ClaudeProvider {
                             }
                             Some("message_stop") => {
                                 if !usages.is_empty() {
-                                    let total = usages.values().try_fold(Usage{input_tokens:0,output_tokens:0}, |total, value| {
+                                    let total = usages.values().try_fold(Usage::default(), |total, value| {
                                         Ok::<_, ProxyError>(Usage {
                                             input_tokens:total.input_tokens.checked_add(value.input_tokens).ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid Claude usage"))?,
+                                            cached_tokens:total.cached_tokens.checked_add(value.cached_tokens).ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid Claude usage"))?,
                                             output_tokens:total.output_tokens.checked_add(value.output_tokens).ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid Claude usage"))?,
+                                            cost_usd:None,
                                         })
                                     })?;
                                     yield ProviderEvent::Usage(total);
@@ -779,7 +781,10 @@ impl Provider for ClaudeProvider {
                         if result.is_some() || message["is_error"] != false || message["subtype"] != "success" {
                             Err(ProxyError::new(ErrorKind::Upstream, "Claude request failed"))?;
                         }
-                        if let Some(usage) = parse_usage(&message["usage"])? { yield ProviderEvent::Usage(usage); }
+                        if let Some(mut usage) = parse_usage(&message["usage"])? {
+                            usage.cost_usd = message["total_cost_usd"].as_f64();
+                            yield ProviderEvent::Usage(usage);
+                        }
                         let finish = match message["stop_reason"].as_str() {
                             Some("max_tokens") => FinishReason::Length,
                             Some("end_turn" | "stop_sequence") | None => FinishReason::Stop,
