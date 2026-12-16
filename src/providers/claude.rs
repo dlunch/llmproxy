@@ -650,7 +650,8 @@ impl Provider for ClaudeProvider {
             let mut lines = FramedRead::new(stdout, LinesCodec::new_with_max_length(8 * 1024 * 1024));
             let mut result = None;
             let mut search_ids = HashSet::new();
-            let mut pending_calls = Vec::<(String, String, String)>::new();
+            // Content block index of each client function call, with its call index and whether arguments arrived.
+            let mut calls = HashMap::<u64, (usize, bool)>::new();
             let mut usages = HashMap::<String, Usage>::new();
             let mut current_message = None::<String>;
             loop {
@@ -721,6 +722,31 @@ impl Provider for ClaudeProvider {
                                 };
                                 yield ProviderEvent::TextDelta(text);
                             }
+                            Some("content_block_start") if event["content_block"]["type"] == "tool_use" => {
+                                let block = &event["content_block"];
+                                let name = block["name"].as_str().and_then(|name| name.strip_prefix("mcp__client__")).filter(|name| function_names.contains(*name));
+                                if let (Some(position), Some(id), Some(name)) = (event["index"].as_u64(), block["id"].as_str(), name) {
+                                    let index = calls.len();
+                                    calls.insert(position, (index, false));
+                                    yield ProviderEvent::ToolCallDelta {index,id:Some(id.into()),name:Some(name.into()),arguments:String::new()};
+                                }
+                            }
+                            Some("content_block_delta") if event["delta"]["type"] == "input_json_delta" => {
+                                let Some(call) = event["index"].as_u64().and_then(|position| calls.get_mut(&position)) else { continue; };
+                                let arguments = match event["delta"]["partial_json"].take() {
+                                    Value::String(arguments) => arguments,
+                                    _ => Err(ProxyError::new(ErrorKind::Upstream, "Invalid Claude tool input delta"))?,
+                                };
+                                if arguments.is_empty() { continue; }
+                                call.1 = true;
+                                let index = call.0;
+                                yield ProviderEvent::ToolCallDelta {index,id:None,name:None,arguments};
+                            }
+                            Some("content_block_stop") => {
+                                if let Some(&(index, false)) = event["index"].as_u64().and_then(|position| calls.get(&position)) {
+                                    yield ProviderEvent::ToolCallDelta {index,id:None,name:None,arguments:"{}".into()};
+                                }
+                            }
                             Some("message_delta") => {
                                 if let (Some(usage), Some(output)) = (current_message.as_ref().and_then(|id| usages.get_mut(id)), event["usage"].get("output_tokens")) {
                                     usage.output_tokens = output.as_u64().ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid Claude usage"))?;
@@ -738,12 +764,9 @@ impl Provider for ClaudeProvider {
                                     })?;
                                     yield ProviderEvent::Usage(total);
                                 }
-                                if !pending_calls.is_empty() {
-                                    // Wait for message_stop to retain parallel calls and final token counts.
+                                if !calls.is_empty() {
+                                    // Hand off at message_stop so parallel calls and final token counts are complete.
                                     process.kill().await.map_err(|_| ProxyError::new(ErrorKind::Upstream, "Cannot stop Claude at function handoff"))?;
-                                    for (index,(id,name,arguments)) in pending_calls.drain(..).enumerate() {
-                                        yield ProviderEvent::ToolCallDelta {index,id:Some(id),name:Some(name),arguments};
-                                    }
                                     yield ProviderEvent::Finished(FinishReason::ToolCalls);
                                     return;
                                 }
@@ -763,11 +786,8 @@ impl Provider for ClaudeProvider {
                             if name == "WebSearch" && search_enabled {
                                 search_ids.insert(id.to_owned());
                                 yield ProviderEvent::WebSearch { id:id.into(),query:block["input"]["query"].as_str().map(str::to_owned),status:WebSearchStatus::Searching };
-                            } else if let Some(name) = name.strip_prefix("mcp__client__").filter(|name| function_names.contains(*name)) {
-                                if !pending_calls.iter().any(|(existing,_,_)| existing == id) {
-                                    pending_calls.push((id.to_owned(), name.to_owned(), block["input"].to_string()));
-                                }
-                            } else {
+                            // Registered client calls were already forwarded from their stream events.
+                            } else if !name.strip_prefix("mcp__client__").is_some_and(|name| function_names.contains(name)) {
                                 Err(ProxyError::new(ErrorKind::Upstream, "Claude requested an unregistered tool"))?;
                             }
                         }

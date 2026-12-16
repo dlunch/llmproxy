@@ -203,7 +203,8 @@ impl Provider for AnthropicProvider {
             .map(|tool| match tool {
                 Tool::WebSearch => json!({"type":"web_search_20250305","name":"web_search"}),
                 Tool::Function(function) => {
-                    let mut tool = json!({"name":function.name});
+                    // Unbuffered input keeps the stream moving while a large argument is generated.
+                    let mut tool = json!({"name":function.name,"eager_input_streaming":true});
                     tool["input_schema"] = function.parameters;
                     if let Some(description) = function.description {
                         tool["description"] = Value::String(description);

@@ -2,7 +2,10 @@ use std::{collections::HashMap, convert::Infallible};
 
 use axum::{
     Json,
-    response::{IntoResponse, Response, Sse, sse::Event},
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event, KeepAlive},
+    },
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -429,13 +432,8 @@ pub(super) async fn chat_stream(
     include_usage: bool,
 ) -> Result<Response, ProxyError> {
     let mut output = Output::new(&stream, account_id, model);
-    let first = stream.next().await.ok_or_else(|| {
-        ProxyError::new(
-            ErrorKind::Upstream,
-            "Provider stream ended without completion",
-        )
-    })??;
-    let mut stream = futures_util::stream::iter([Ok(first)]).chain(stream);
+    // The response starts on acceptance so its headers never wait for model output.
+    stream.accepted().await?;
     output.pending_log = Some(StreamProtocol::Chat);
     let body = async_stream::stream! {
         let mut initial = json!({"id":format!("chatcmpl_{}",output.id),"object":"chat.completion.chunk","created":output.created,"model":output.model,
@@ -488,7 +486,10 @@ pub(super) async fn chat_stream(
         output.log_stream(&mut response);
         yield Ok(event);
     };
-    Ok(Sse::new(body).into_response())
+    // Comment frames keep proxies from closing a stream that is idle while the model works.
+    Ok(Sse::new(body)
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 fn response_event(value: &mut Value, sequence: &mut u64) -> Result<Event, Infallible> {
@@ -505,13 +506,8 @@ pub(super) async fn responses_stream(
     model: String,
 ) -> Result<Response, ProxyError> {
     let mut output = Output::new(&stream, account_id, model);
-    let first = stream.next().await.ok_or_else(|| {
-        ProxyError::new(
-            ErrorKind::Upstream,
-            "Provider stream ended without completion",
-        )
-    })??;
-    let mut stream = futures_util::stream::iter([Ok(first)]).chain(stream);
+    // The response starts on acceptance so its headers never wait for model output.
+    stream.accepted().await?;
     output.pending_log = Some(StreamProtocol::Responses);
     let body = async_stream::stream! {
         let mut sequence = 0;
@@ -543,5 +539,8 @@ pub(super) async fn responses_stream(
         output.log_stream(&mut terminal["response"]);
         yield event;
     };
-    Ok(Sse::new(body).into_response())
+    // Comment frames keep proxies from closing a stream that is idle while the model works.
+    Ok(Sse::new(body)
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }

@@ -139,6 +139,10 @@ impl Provider for FakeProvider {
             .messages
             .last()
             .is_some_and(|message| has_text(message, "benchmark"));
+        let silent = request
+            .messages
+            .last()
+            .is_some_and(|message| has_text(message, "silent"));
         let changed_call = request
             .messages
             .last()
@@ -187,6 +191,9 @@ impl Provider for FakeProvider {
                 )
                 .collect(),
         );
+        if silent {
+            return Ok(Box::pin(futures_util::stream::pending()));
+        }
         if benchmark {
             return Ok(Box::pin(futures_util::stream::iter(
                 (0..2048)
@@ -987,6 +994,41 @@ async fn streams_have_stable_ids_ordered_events_and_correct_terminals() {
         let (status, body) = fixture.post(endpoint, request).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(!body.contains("response.created"));
+    }
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn streams_start_before_the_provider_produces_output() {
+    let fixture = Fixture::new().await;
+    for (endpoint, request, opening) in [
+        (
+            "/v1/chat/completions",
+            json!({"model":"test","messages":[{"role":"user","content":"silent"}],"stream":true}),
+            "\"role\":\"assistant\"",
+        ),
+        (
+            "/v1/responses",
+            json!({"model":"test","input":"silent","stream":true}),
+            "event: response.created",
+        ),
+    ] {
+        let authorization = format!("Bearer {}", fixture.token);
+        let mut response = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.post_response(endpoint, request, Some(&authorization)),
+        )
+        .await
+        .expect("response headers waited for provider output");
+        assert_eq!(response.status(), StatusCode::OK);
+        let frame = tokio::time::timeout(Duration::from_secs(5), response.body_mut().frame())
+            .await
+            .expect("opening event waited for provider output")
+            .unwrap()
+            .unwrap();
+        let data = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+        assert!(data.contains(opening), "{data}");
     }
     fixture.cleanup().await;
 }

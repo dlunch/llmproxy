@@ -8,7 +8,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt, future::BoxFuture};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
@@ -101,7 +101,21 @@ pub struct GatewayStream {
     pub request_id: Uuid,
     pub created_at: DateTime<Utc>,
     receiver: mpsc::Receiver<Result<ProviderEvent, ProxyError>>,
+    acceptance: oneshot::Receiver<()>,
     cancellation: CancellationToken,
+}
+
+impl GatewayStream {
+    /// Resolves once the provider accepts the request, before it produces any output.
+    pub async fn accepted(&mut self) -> Result<(), ProxyError> {
+        if (&mut self.acceptance).await.is_ok() {
+            return Ok(());
+        }
+        // The lifecycle task dropped the signal, so its terminal error is the only item left.
+        Err(self.next().await.and_then(Result::err).unwrap_or_else(|| {
+            ProxyError::new(ErrorKind::Upstream, "Upstream ended before completion")
+        }))
+    }
 }
 
 impl Stream for GatewayStream {
@@ -242,6 +256,7 @@ impl Gateway {
         let store = self.store.clone();
         let metrics = self.metrics.clone();
         let (sender, receiver) = mpsc::channel(16);
+        let (accepted, acceptance) = oneshot::channel();
         let cancellation = CancellationToken::new();
         let task_cancellation = cancellation.clone();
         metrics.started(&provider_id, token_id);
@@ -262,6 +277,7 @@ impl Gateway {
                     result = call(provider, provider_id.clone(), upstream_model, task_cancellation.clone()) => result?,
                 };
                 drop(preparation_timer);
+                let _ = accepted.send(());
                 loop {
                     let event = tokio::select! {
                         biased;
@@ -364,6 +380,7 @@ impl Gateway {
             request_id,
             created_at,
             receiver,
+            acceptance,
             cancellation,
         })
     }

@@ -390,7 +390,7 @@ async fn maps_requests_and_streams_text_and_function_calls() {
                     {"type":"tool_result","tool_use_id":"call-2","content":""}]}],
             "stop_sequences":["END"],
             "tools":[
-                {"name":"weather","description":"Find weather","input_schema":{"type":"object","additionalProperties":false},"strict":true},
+                {"name":"weather","eager_input_streaming":true,"description":"Find weather","input_schema":{"type":"object","additionalProperties":false},"strict":true},
                 {"type":"web_search_20250305","name":"web_search"}],
             "tool_choice":{"type":"tool","name":"weather"}})
     );

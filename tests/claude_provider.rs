@@ -92,6 +92,13 @@ if scenario=='parallel':
  stream({'type':'message_start','message':{'id':'msg-tools','usage':second}})
  for index,city in enumerate(['Seoul','Busan']):
   call={'type':'tool_use','id':f'call-{index}','name':'mcp__client__lookup_weather','input':{'city':city}}
+  stream({'type':'content_block_start','index':index,'content_block':{**call,'input':{}}})
+  # The first call stays open until the client has observed its start.
+  while index==0 and not (capture/'release').exists(): time.sleep(0.01)
+  arguments=json.dumps(call['input'])
+  for fragment in ['',arguments[:5],arguments[5:]]:
+   stream({'type':'content_block_delta','index':index,'delta':{'type':'input_json_delta','partial_json':fragment}})
+  stream({'type':'content_block_stop','index':index})
   assistant('msg-tools',second,call)
   if index==0:
    emit({'type':'control_request','request_id':'must-not-execute','request':{'subtype':'mcp_message','server_name':'client','message':{'jsonrpc':'2.0','id':99,'method':'tools/call','params':{'name':'lookup_weather','arguments':{'city':city}}}}})
@@ -400,12 +407,14 @@ async fn parallel_function_handoff_preserves_calls_and_cumulative_search_usage()
                 id,
                 name,
                 arguments,
-            } => calls.push((
-                index,
-                id.unwrap(),
-                name.unwrap(),
-                serde_json::from_str::<Value>(&arguments).unwrap(),
-            )),
+            } => match id {
+                Some(id) => {
+                    assert_eq!(index, calls.len());
+                    calls.push((index, id, name.unwrap(), arguments));
+                    std::fs::write(dir.path().join("release"), "").unwrap();
+                }
+                None => calls[index].3.push_str(&arguments),
+            },
             ProviderEvent::Usage(value) => {
                 usage = Some((
                     value.input_tokens,
@@ -442,13 +451,13 @@ async fn parallel_function_handoff_preserves_calls_and_cumulative_search_usage()
                 0,
                 "call-0".into(),
                 "lookup_weather".into(),
-                json!({"city":"Seoul"})
+                r#"{"city": "Seoul"}"#.into()
             ),
             (
                 1,
                 "call-1".into(),
                 "lookup_weather".into(),
-                json!({"city":"Busan"})
+                r#"{"city": "Busan"}"#.into()
             )
         ]
     );
@@ -717,15 +726,18 @@ async fn actual_cli_roundtrips_parallel_calls_against_a_local_messages_api() {
     {
         match event.unwrap() {
             ProviderEvent::ToolCallDelta {
+                index,
                 id,
                 name,
                 arguments,
-                ..
-            } => calls.push(ToolCall {
-                id: id.unwrap(),
-                name: name.unwrap(),
-                arguments,
-            }),
+            } => match id {
+                Some(id) => calls.push(ToolCall {
+                    id,
+                    name: name.unwrap(),
+                    arguments,
+                }),
+                None => calls[index].arguments.push_str(&arguments),
+            },
             ProviderEvent::Usage(value) => usage = Some((value.input_tokens, value.output_tokens)),
             ProviderEvent::Finished(FinishReason::ToolCalls) => handoff = true,
             _ => {}
