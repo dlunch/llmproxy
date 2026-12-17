@@ -710,10 +710,10 @@ fn response_messages(items: &mut [Value]) -> Result<Vec<Message>, ProxyError> {
             "web_search_call" | "code_interpreter_call" => {
                 let call = ServerToolHistory::deserialize(&*item)
                     .map_err(|_| invalid("Unsupported hosted tool history item"))?;
-                if call.id.is_empty() || call.status != "completed" {
-                    return Err(invalid("Only completed hosted tool history is supported"));
+                if call.id.is_empty() || !matches!(call.status.as_str(), "completed" | "failed") {
+                    return Err(invalid("Only finished hosted tool history is supported"));
                 }
-                // Completed hosted tool calls are informational; the following assistant text is the result.
+                // Finished hosted tool calls are informational; the following assistant text is the result.
             }
             "function_call" => {
                 let call = InputCall::deserialize(&*item)

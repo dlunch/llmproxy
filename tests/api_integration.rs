@@ -1590,7 +1590,10 @@ async fn hosted_code_interpreter_returns_responses_items_and_accepts_them_as_his
         body["output"][0],
         json!({"id":"ci_1","type":"code_interpreter_call","status":"completed","code":"print(1)","outputs":null})
     );
-    let mut history = vec![json!({"role":"user","content":"interpret"})];
+    let mut history = vec![
+        json!({"role":"user","content":"interpret"}),
+        json!({"id":"ws_1","type":"web_search_call","status":"failed"}),
+    ];
     history.extend(body["output"].as_array().unwrap().iter().cloned());
     history.push(json!({"role":"user","content":"continue"}));
     let (status, followup) = fixture
