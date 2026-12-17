@@ -81,8 +81,8 @@ use futures_util::StreamExt;
 use llmproxy::{
     core::{
         Content, ContentPart, ErrorKind, FinishReason, FunctionDefinition, ImageRequest,
-        InferenceRequest, Message, Provider, ProviderEvent, ProviderKind, Role, Tool, ToolCall,
-        ToolChoice, WebSearchStatus,
+        InferenceRequest, Message, Provider, ProviderEvent, ProviderKind, Role, ServerToolCall,
+        ServerToolStatus, Tool, ToolCall, ToolChoice, WebAction,
     },
     providers::codex::CodexProvider,
     store::PgStore,
@@ -228,6 +228,8 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
             assert_eq!(body["input"][2]["role"], "assistant");
             assert_eq!(body["input"][2]["content"][0]["type"], "output_text");
             if body["model"] == "tools" {
+                // The code interpreter request is not forwarded.
+                assert_eq!(body["tools"].as_array().unwrap().len(), 2);
                 assert_eq!(body["tools"][0]["type"], "web_search");
                 assert_eq!(body["tools"][1]["type"], "function");
                 assert_eq!(body["tools"][1]["name"], "weather");
@@ -242,6 +244,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
                     json!({"type":"response.web_search_call.in_progress","item_id":"ws-1"}),
                     json!({"type":"response.web_search_call.searching","item_id":"ws-1"}),
                     json!({"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws-1","status":"completed","action":{"type":"search","query":"Seoul weather"}}}),
+                    json!({"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws-2","status":"completed","action":{"type":"open_page","url":"https://example.com/weather"}}}),
                     json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"앞🙂"}),
                     json!({"type":"response.output_text.delta","output_index":2,"content_index":0,"delta":"서울"}),
                     json!({"type":"response.output_text.annotation.added","output_index":2,"content_index":0,"annotation":{"type":"url_citation","url":"https://example.com/weather","title":"Weather","start_index":0,"end_index":2}}),
@@ -469,6 +472,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
     });
     tool_request.tools = vec![
         Tool::WebSearch,
+        Tool::CodeInterpreter,
         Tool::Function(FunctionDefinition {
             name: "weather".into(),
             description: Some("Find weather".into()),
@@ -528,17 +532,21 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
                     assert_eq!(name.as_deref(), Some("weather"));
                 }
             }
-            ProviderEvent::WebSearch { id, query, status } => {
-                assert_eq!(id, "ws-1");
-                match status {
-                    WebSearchStatus::InProgress => search_statuses.push("in_progress"),
-                    WebSearchStatus::Searching => search_statuses.push("searching"),
-                    WebSearchStatus::Completed => {
-                        assert_eq!(query.as_deref(), Some("Seoul weather"));
-                        search_statuses.push("completed");
-                    }
+            ProviderEvent::ServerTool {
+                id,
+                call: ServerToolCall::WebSearch(action),
+                status,
+            } => search_statuses.push(match (status, action) {
+                (ServerToolStatus::InProgress, None) => format!("{id} in_progress"),
+                (ServerToolStatus::Running, None) => format!("{id} searching"),
+                (ServerToolStatus::Completed, Some(WebAction::Search { query })) => {
+                    format!("{id} completed search {query}")
                 }
-            }
+                (ServerToolStatus::Completed, Some(WebAction::OpenPage { url })) => {
+                    format!("{id} completed open {url}")
+                }
+                _ => panic!("unexpected web search event"),
+            }),
             ProviderEvent::Citation {
                 url,
                 title,
@@ -556,7 +564,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
             }
             ProviderEvent::Usage(usage) => assert_eq!(usage.output_tokens, 8),
             ProviderEvent::TextDelta(delta) => text.push_str(&delta),
-            ProviderEvent::Image(_) => panic!("unexpected image"),
+            _ => panic!("unexpected event"),
         }
     }
     assert_eq!(arguments, "{\"city\":\"Seoul\"}");
@@ -564,7 +572,12 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
     assert_eq!(text, "앞🙂서울");
     assert_eq!(
         search_statuses,
-        vec!["in_progress", "searching", "completed"]
+        [
+            "ws-1 in_progress",
+            "ws-1 searching",
+            "ws-1 completed search Seoul weather",
+            "ws-2 completed open https://example.com/weather",
+        ]
     );
     assert_eq!(citations, 1);
     assert!(tool_finished);

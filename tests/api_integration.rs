@@ -15,8 +15,8 @@ use llmproxy::{
     api::{ApiState, router},
     core::{
         Content, ContentPart, ErrorKind, EventStream, FinishReason, ImageRequest, InferenceRequest,
-        Message, Provider, ProviderEvent, ProxyError, Role, Tool, ToolChoice, Usage,
-        WebSearchStatus,
+        Message, Provider, ProviderEvent, ProxyError, Role, ServerToolCall, ServerToolStatus, Tool,
+        ToolChoice, Usage, WebAction,
     },
     gateway::{ConfiguredPolicy, Gateway},
     metrics::Metrics,
@@ -131,6 +131,35 @@ impl Provider for FakeProvider {
             assert!(matches!(request.tools.as_slice(), [Tool::WebSearch]));
             assert!(matches!(request.tool_choice, ToolChoice::Auto));
         }
+        if request
+            .messages
+            .last()
+            .is_some_and(|message| has_text(message, "interpret"))
+        {
+            // Duplicate and unsupported hosted tools are dropped.
+            assert!(matches!(request.tools.as_slice(), [Tool::CodeInterpreter]));
+            return Ok(Box::pin(futures_util::stream::iter(vec![
+                Ok(ProviderEvent::ServerTool {
+                    id: "ci_1".into(),
+                    call: ServerToolCall::CodeInterpreter { code: None },
+                    status: ServerToolStatus::InProgress,
+                }),
+                Ok(ProviderEvent::ServerTool {
+                    id: "ci_1".into(),
+                    call: ServerToolCall::CodeInterpreter {
+                        code: Some("print(1)".into()),
+                    },
+                    status: ServerToolStatus::Running,
+                }),
+                Ok(ProviderEvent::ServerTool {
+                    id: "ci_1".into(),
+                    call: ServerToolCall::CodeInterpreter { code: None },
+                    status: ServerToolStatus::Completed,
+                }),
+                Ok(ProviderEvent::TextDelta("1".into())),
+                Ok(ProviderEvent::Finished(FinishReason::Stop)),
+            ])));
+        }
         let fail = request
             .messages
             .iter()
@@ -237,20 +266,22 @@ impl Provider for FakeProvider {
         }
         if search {
             return Ok(Box::pin(futures_util::stream::iter(vec![
-                Ok(ProviderEvent::WebSearch {
+                Ok(ProviderEvent::ServerTool {
                     id: "ws_1".into(),
-                    query: None,
-                    status: WebSearchStatus::InProgress,
+                    call: ServerToolCall::WebSearch(None),
+                    status: ServerToolStatus::InProgress,
                 }),
-                Ok(ProviderEvent::WebSearch {
+                Ok(ProviderEvent::ServerTool {
                     id: "ws_1".into(),
-                    query: Some("weather".into()),
-                    status: WebSearchStatus::Searching,
+                    call: ServerToolCall::WebSearch(Some(WebAction::Search {
+                        query: "weather".into(),
+                    })),
+                    status: ServerToolStatus::Running,
                 }),
-                Ok(ProviderEvent::WebSearch {
+                Ok(ProviderEvent::ServerTool {
                     id: "ws_1".into(),
-                    query: Some("weather".into()),
-                    status: WebSearchStatus::Completed,
+                    call: ServerToolCall::WebSearch(None),
+                    status: ServerToolStatus::Completed,
                 }),
                 Ok(ProviderEvent::TextDelta("Sunny".into())),
                 Ok(ProviderEvent::Citation {
@@ -1543,5 +1574,38 @@ async fn json_logs_include_correlated_bodies_and_never_authentication_headers() 
         );
         serde_json::from_str::<Value>(error["fields"]["body_json"].as_str().unwrap()).unwrap();
     }
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn hosted_code_interpreter_returns_responses_items_and_accepts_them_as_history() {
+    let fixture = Fixture::new().await;
+    let request = json!({"model":"test","input":"interpret","tools":[
+        {"type":"code_interpreter","container":{"type":"auto"}},{"type":"code_interpreter"},{"type":"image_generation"}]});
+    let (status, body) = fixture.post("/v1/responses", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body["output"][0],
+        json!({"id":"ci_1","type":"code_interpreter_call","status":"completed","code":"print(1)","outputs":null})
+    );
+    let mut history = vec![json!({"role":"user","content":"interpret"})];
+    history.extend(body["output"].as_array().unwrap().iter().cloned());
+    history.push(json!({"role":"user","content":"continue"}));
+    let (status, followup) = fixture
+        .post("/v1/responses", json!({"model":"test","input":history}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{followup}");
+    assert_eq!(
+        fixture.observed.lock().unwrap().last().unwrap(),
+        &["user:interpret", "assistant:1", "user:continue"]
+    );
+    let mut request = request;
+    request["stream"] = json!(true);
+    let (status, body) = fixture.post("/v1/responses", request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("response.code_interpreter_call.interpreting"));
+    assert!(body.contains("response.code_interpreter_call.completed"));
     fixture.cleanup().await;
 }

@@ -365,7 +365,6 @@ fn tools(
 ) -> Result<(Vec<Tool>, ToolChoice), ProxyError> {
     let mut tools = Vec::new();
     let mut names = std::collections::HashSet::new();
-    let mut search = false;
     for mut value in values {
         let kind = value
             .get("type")
@@ -402,9 +401,18 @@ fn tools(
                     strict: function.strict,
                 }));
             }
-            "web_search" | "web_search_preview" if responses && !search => {
+            "web_search" | "web_search_preview"
+                if responses && !tools.iter().any(|tool| matches!(tool, Tool::WebSearch)) =>
+            {
                 tools.push(Tool::WebSearch);
-                search = true;
+            }
+            "code_interpreter"
+                if responses
+                    && !tools
+                        .iter()
+                        .any(|tool| matches!(tool, Tool::CodeInterpreter)) =>
+            {
+                tools.push(Tool::CodeInterpreter);
             }
             _ => {}
         }
@@ -681,7 +689,7 @@ struct InputResult {
 }
 
 #[derive(Deserialize)]
-struct SearchHistory {
+struct ServerToolHistory {
     id: String,
     status: String,
 }
@@ -699,13 +707,13 @@ fn response_messages(items: &mut [Value]) -> Result<Vec<Message>, ProxyError> {
                 .ok_or_else(|| invalid("Invalid input item type"))?,
         };
         match kind {
-            "web_search_call" => {
-                let search = SearchHistory::deserialize(&*item)
-                    .map_err(|_| invalid("Unsupported web search history item"))?;
-                if search.id.is_empty() || search.status != "completed" {
-                    return Err(invalid("Only completed web search history is supported"));
+            "web_search_call" | "code_interpreter_call" => {
+                let call = ServerToolHistory::deserialize(&*item)
+                    .map_err(|_| invalid("Unsupported hosted tool history item"))?;
+                if call.id.is_empty() || call.status != "completed" {
+                    return Err(invalid("Only completed hosted tool history is supported"));
                 }
-                // Completed search metadata is informational; the following assistant text is the result.
+                // Completed hosted tool calls are informational; the following assistant text is the result.
             }
             "function_call" => {
                 let call = InputCall::deserialize(&*item)

@@ -16,7 +16,7 @@ pub use crate::store::{ProviderState, QuotaWindow};
 use crate::{
     core::{
         ErrorKind, EventStream, ImageRequest, InferenceRequest, Principal, Provider, ProviderEvent,
-        ProviderKind, ProxyError, RoutingContext, RoutingStrategy,
+        ProviderKind, ProxyError, RoutingContext, RoutingStrategy, ServerToolCall, WebAction,
     },
     metrics::{Metrics, Stage},
     store::{NewRequest, PgStore},
@@ -301,9 +301,14 @@ impl Gateway {
                                 .saturating_add(id.as_ref().map_or(0, String::len))
                                 .saturating_add(name.as_ref().map_or(0, String::len));
                         }
-                        ProviderEvent::WebSearch { id, query, .. } => {
-                            output_bytes = output_bytes.saturating_add(id.len())
-                                .saturating_add(query.as_ref().map_or(0, String::len));
+                        ProviderEvent::ServerTool { id, call, .. } => {
+                            output_bytes = output_bytes.saturating_add(id.len()).saturating_add(match call {
+                                ServerToolCall::WebSearch(None) | ServerToolCall::CodeInterpreter { code: None } => 0,
+                                ServerToolCall::WebSearch(Some(WebAction::Search { query })) => query.len(),
+                                ServerToolCall::WebSearch(Some(WebAction::OpenPage { url })) => url.len(),
+                                ServerToolCall::WebSearch(Some(WebAction::FindInPage { url, pattern })) => url.len().saturating_add(pattern.len()),
+                                ServerToolCall::CodeInterpreter { code: Some(code) } => code.len(),
+                            });
                         }
                         ProviderEvent::Citation { url, title, .. } => {
                             output_bytes = output_bytes.saturating_add(url.len()).saturating_add(title.len());

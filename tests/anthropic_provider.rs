@@ -10,8 +10,8 @@ use futures_util::StreamExt;
 use llmproxy::{
     core::{
         Content, ContentPart, ErrorKind, EventStream, FinishReason, FunctionDefinition,
-        InferenceRequest, Message, Provider, ProviderEvent, ProxyError, Role, Tool, ToolCall,
-        ToolChoice, WebSearchStatus,
+        InferenceRequest, Message, Provider, ProviderEvent, ProxyError, Role, ServerToolCall,
+        ServerToolStatus, Tool, ToolCall, ToolChoice, WebAction,
     },
     providers::anthropic::AnthropicProvider,
     store::PgStore,
@@ -105,10 +105,18 @@ async fn respond(captured: Captured, headers: HeaderMap, body: Value) -> Respons
             events.push(json!({"type":"content_block_delta","index":3,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://rust-lang.org","title":"Rust","encrypted_index":"idx","cited_text":"Rust"}}}));
             events.push(json!({"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"Rust 1"}}));
             events.push(json!({"type":"content_block_stop","index":3}));
-            events.extend(stop(
-                "pause_turn",
-                json!({"input_tokens":20,"output_tokens":5}),
-            ));
+            events.push(json!({"type":"content_block_start","index":4,"content_block":{"type":"server_tool_use","id":"srvtoolu_2","name":"web_fetch","input":{}}}));
+            events.push(json!({"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"url\":\"https://rust-lang.org/learn\"}"}}));
+            events.push(json!({"type":"content_block_stop","index":4}));
+            events.push(json!({"type":"content_block_start","index":5,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_fetch_result","url":"https://rust-lang.org/learn","content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":"Learn"}}}}}));
+            events.push(json!({"type":"content_block_stop","index":5}));
+            events.push(json!({"type":"content_block_start","index":6,"content_block":{"type":"server_tool_use","id":"srvtoolu_3","name":"bash_code_execution","input":{}}}));
+            events.push(json!({"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"echo 1\"}"}}));
+            events.push(json!({"type":"content_block_stop","index":6}));
+            events.push(json!({"type":"content_block_start","index":7,"content_block":{"type":"bash_code_execution_tool_result","tool_use_id":"srvtoolu_3","content":{"type":"bash_code_execution_result","stdout":"1\n","stderr":"","return_code":0,"content":[]}}}));
+            events.push(json!({"type":"content_block_stop","index":7}));
+            events.push(json!({"type":"message_delta","delta":{"stop_reason":"pause_turn","stop_sequence":null,"container":{"id":"container_1","expires_at":"2026-12-17T00:00:00Z"}},"usage":{"input_tokens":20,"output_tokens":5}}));
+            events.push(json!({"type":"message_stop"}));
         }
         "search" => {
             events.extend(text_block(0, "끝"));
@@ -352,7 +360,7 @@ async fn maps_requests_and_streams_text_and_function_calls() {
                 }
                 arguments[index].push_str(&delta);
             }
-            ProviderEvent::WebSearch { id, status, .. } => {
+            ProviderEvent::ServerTool { id, status, .. } => {
                 assert_eq!(id, "srvtoolu_2");
                 searches.push(status);
             }
@@ -369,9 +377,9 @@ async fn maps_requests_and_streams_text_and_function_calls() {
     assert!(matches!(
         searches[..],
         [
-            WebSearchStatus::InProgress,
-            WebSearchStatus::Searching,
-            WebSearchStatus::Completed
+            ServerToolStatus::InProgress,
+            ServerToolStatus::Running,
+            ServerToolStatus::Completed
         ]
     ));
     assert_eq!(ids, [(0, "toolu_1".to_owned()), (1, "toolu_2".to_owned())]);
@@ -391,7 +399,8 @@ async fn maps_requests_and_streams_text_and_function_calls() {
             "stop_sequences":["END"],
             "tools":[
                 {"name":"weather","eager_input_streaming":true,"description":"Find weather","input_schema":{"type":"object","additionalProperties":false},"strict":true},
-                {"type":"web_search_20250305","name":"web_search"}],
+                {"type":"web_search_20250305","name":"web_search"},
+                {"type":"web_fetch_20250910","name":"web_fetch"}],
             "tool_choice":{"type":"tool","name":"weather"}})
     );
 
@@ -456,11 +465,11 @@ async fn forwards_client_cache_markers() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL PostgreSQL"]
-async fn resumes_paused_web_search_with_citations() {
+async fn resumes_paused_server_tools_with_citations() {
     let fixture = fixture().await;
     let (provider, captured) = (&fixture.provider, &fixture.captured);
     let mut search = request("search");
-    search.tools = vec![Tool::WebSearch];
+    search.tools = vec![Tool::WebSearch, Tool::CodeInterpreter];
     search.max_output_tokens = Some(100);
     let mut text = String::new();
     let mut searches = Vec::new();
@@ -470,13 +479,25 @@ async fn resumes_paused_web_search_with_citations() {
     for event in events(provider, search).await {
         match event.unwrap() {
             ProviderEvent::TextDelta(delta) => text.push_str(&delta),
-            ProviderEvent::WebSearch { id, query, status } => {
-                assert_eq!(id, "srvtoolu_1");
-                searches.push(match status {
-                    WebSearchStatus::InProgress => "in_progress".to_owned(),
-                    WebSearchStatus::Searching => format!("searching {}", query.unwrap()),
-                    WebSearchStatus::Completed => "completed".to_owned(),
-                });
+            ProviderEvent::ServerTool { id, call, status } => {
+                let detail = match call {
+                    ServerToolCall::WebSearch(None)
+                    | ServerToolCall::CodeInterpreter { code: None } => String::new(),
+                    ServerToolCall::WebSearch(Some(WebAction::Search { query })) => {
+                        format!(" search {query}")
+                    }
+                    ServerToolCall::WebSearch(Some(WebAction::OpenPage { url })) => {
+                        format!(" open {url}")
+                    }
+                    ServerToolCall::CodeInterpreter { code: Some(code) } => format!(" code {code}"),
+                    _ => panic!("unexpected server tool call"),
+                };
+                let status = match status {
+                    ServerToolStatus::InProgress => "in_progress",
+                    ServerToolStatus::Running => "running",
+                    ServerToolStatus::Completed => "completed",
+                };
+                searches.push(format!("{id} {status}{detail}"));
             }
             ProviderEvent::Citation {
                 url,
@@ -497,7 +518,20 @@ async fn resumes_paused_web_search_with_citations() {
     }
     assert!(finished);
     assert_eq!(text, "앞🙂Rust 1끝");
-    assert_eq!(searches, ["in_progress", "searching rust", "completed"]);
+    assert_eq!(
+        searches,
+        [
+            "srvtoolu_1 in_progress",
+            "srvtoolu_1 running search rust",
+            "srvtoolu_1 completed",
+            "srvtoolu_2 in_progress",
+            "srvtoolu_2 running open https://rust-lang.org/learn",
+            "srvtoolu_2 completed",
+            "srvtoolu_3 in_progress",
+            "srvtoolu_3 running code echo 1",
+            "srvtoolu_3 completed",
+        ]
+    );
     // Character offsets into all text of the response: the cited block follows "앞🙂".
     assert_eq!(
         citations,
@@ -512,8 +546,12 @@ async fn resumes_paused_web_search_with_citations() {
         assert_eq!(captured[1].1["max_tokens"], 95);
         assert_eq!(
             captured[0].1["tools"],
-            json!([{"type":"web_search_20250305","name":"web_search"}])
+            json!([{"type":"web_search_20250305","name":"web_search"},
+                {"type":"web_fetch_20250910","name":"web_fetch"},
+                {"type":"code_execution_20260521","name":"code_execution"}])
         );
+        assert_eq!(captured[0].1.get("container"), None);
+        assert_eq!(captured[1].1["container"], "container_1");
         let messages = captured[1].1["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0], captured[0].1["messages"][0]);
@@ -523,7 +561,11 @@ async fn resumes_paused_web_search_with_citations() {
             {"type":"text","text":"앞🙂"},
             {"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"rust"}},
             {"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://rust-lang.org","title":"Rust","encrypted_content":"opaque"}]},
-            {"type":"text","text":"Rust 1","citations":[{"type":"web_search_result_location","url":"https://rust-lang.org","title":"Rust","encrypted_index":"idx","cited_text":"Rust"}]}]})
+            {"type":"text","text":"Rust 1","citations":[{"type":"web_search_result_location","url":"https://rust-lang.org","title":"Rust","encrypted_index":"idx","cited_text":"Rust"}]},
+            {"type":"server_tool_use","id":"srvtoolu_2","name":"web_fetch","input":{"url":"https://rust-lang.org/learn"}},
+            {"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_fetch_result","url":"https://rust-lang.org/learn","content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":"Learn"}}}},
+            {"type":"server_tool_use","id":"srvtoolu_3","name":"bash_code_execution","input":{"command":"echo 1"}},
+            {"type":"bash_code_execution_tool_result","tool_use_id":"srvtoolu_3","content":{"type":"bash_code_execution_result","stdout":"1\n","stderr":"","return_code":0,"content":[]}}]})
         );
     }
 

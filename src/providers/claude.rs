@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::core::{
     ErrorKind, EventStream, FinishReason, InferenceRequest, Provider, ProviderEvent, ProviderKind,
-    ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
+    ProxyError, Role, ServerToolCall, ServerToolStatus, Tool, ToolChoice, Usage, WebAction,
 };
 
 use super::anthropic::{content_blocks, system_text};
@@ -785,7 +785,8 @@ impl Provider for ClaudeProvider {
                             let id = block["id"].as_str().ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid Claude tool call"))?;
                             if name == "WebSearch" && search_enabled {
                                 search_ids.insert(id.to_owned());
-                                yield ProviderEvent::WebSearch { id:id.into(),query:block["input"]["query"].as_str().map(str::to_owned),status:WebSearchStatus::Searching };
+                                let action = block["input"]["query"].as_str().map(|query| WebAction::Search { query: query.into() });
+                                yield ProviderEvent::ServerTool { id:id.into(),call:ServerToolCall::WebSearch(action),status:ServerToolStatus::Running };
                             // Registered client calls were already forwarded from their stream events.
                             } else if !name.strip_prefix("mcp__client__").is_some_and(|name| function_names.contains(name)) {
                                 Err(ProxyError::new(ErrorKind::Upstream, "Claude requested an unregistered tool"))?;
@@ -796,7 +797,7 @@ impl Provider for ClaudeProvider {
                         if let Some(blocks) = message["message"]["content"].as_array() {
                             for block in blocks {
                                 if let Some(id) = block["tool_use_id"].as_str().filter(|id| search_ids.remove(*id)) {
-                                    yield ProviderEvent::WebSearch {id:id.into(),query:None,status:WebSearchStatus::Completed};
+                                    yield ProviderEvent::ServerTool {id:id.into(),call:ServerToolCall::WebSearch(None),status:ServerToolStatus::Completed};
                                 }
                             }
                         }

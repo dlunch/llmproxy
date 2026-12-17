@@ -15,8 +15,8 @@ use super::{auth_json, credentials_need_refresh};
 use crate::{
     core::{
         Content, ContentPart, ErrorKind, EventStream, FinishReason, ImageRequest, InferenceRequest,
-        Provider, ProviderEvent, ProviderKind, ProxyError, Role, Tool, ToolChoice, Usage,
-        WebSearchStatus,
+        Provider, ProviderEvent, ProviderKind, ProxyError, Role, ServerToolCall, ServerToolStatus,
+        Tool, ToolChoice, Usage, WebAction,
     },
     metrics::{Metrics, Stage},
     store::{PgStore, ProviderCredentials, QuotaWindow},
@@ -552,8 +552,10 @@ impl Provider for CodexProvider {
         let tools: Vec<_> = request
             .tools
             .into_iter()
-            .map(|tool| match tool {
-                Tool::WebSearch => json!({"type":"web_search"}),
+            .filter_map(|tool| match tool {
+                // Codex CLI never sends a hosted code interpreter, so the backend is not known to run one.
+                Tool::CodeInterpreter => None,
+                Tool::WebSearch => Some(json!({"type":"web_search"})),
                 Tool::Function(function) => {
                     let mut tool = json!({"type":"function", "name":function.name});
                     tool["parameters"] = function.parameters;
@@ -563,7 +565,7 @@ impl Provider for CodexProvider {
                     if let Some(strict) = function.strict {
                         tool["strict"] = json!(strict);
                     }
-                    tool
+                    Some(tool)
                 }
             })
             .collect();
@@ -665,11 +667,11 @@ impl Provider for CodexProvider {
                             Some("response.web_search_call.in_progress" | "response.web_search_call.searching" | "response.web_search_call.completed") => {
                                 let id = event["item_id"].as_str().ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid Codex web search event"))?.to_owned();
                                 let status = match event["type"].as_str() {
-                                    Some("response.web_search_call.in_progress") => WebSearchStatus::InProgress,
-                                    Some("response.web_search_call.searching") => WebSearchStatus::Searching,
-                                    _ => WebSearchStatus::Completed,
+                                    Some("response.web_search_call.in_progress") => ServerToolStatus::InProgress,
+                                    Some("response.web_search_call.searching") => ServerToolStatus::Running,
+                                    _ => ServerToolStatus::Completed,
                                 };
-                                yield ProviderEvent::WebSearch { id, query: None, status };
+                                yield ProviderEvent::ServerTool { id, call: ServerToolCall::WebSearch(None), status };
                             }
                             Some("response.output_text.annotation.added") => {
                                 let annotation = &event["annotation"];
@@ -898,9 +900,9 @@ fn search_item(item: &Value) -> Result<ProviderEvent, ProxyError> {
         .ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid Codex web search"))?
         .to_owned();
     let status = match item["status"].as_str() {
-        Some("in_progress") => WebSearchStatus::InProgress,
-        Some("searching") => WebSearchStatus::Searching,
-        Some("completed") => WebSearchStatus::Completed,
+        Some("in_progress") => ServerToolStatus::InProgress,
+        Some("searching") => ServerToolStatus::Running,
+        Some("completed") => ServerToolStatus::Completed,
         _ => {
             return Err(ProxyError::new(
                 ErrorKind::Upstream,
@@ -908,8 +910,21 @@ fn search_item(item: &Value) -> Result<ProviderEvent, ProxyError> {
             ));
         }
     };
-    let query = item["action"]["query"].as_str().map(str::to_owned);
-    Ok(ProviderEvent::WebSearch { id, query, status })
+    let action = &item["action"];
+    let field = |field: &str| action[field].as_str().map(str::to_owned);
+    let action = match action["type"].as_str() {
+        Some("search") => field("query").map(|query| WebAction::Search { query }),
+        Some("open_page") => field("url").map(|url| WebAction::OpenPage { url }),
+        Some("find_in_page") => field("url")
+            .zip(field("pattern"))
+            .map(|(url, pattern)| WebAction::FindInPage { url, pattern }),
+        _ => None,
+    };
+    Ok(ProviderEvent::ServerTool {
+        id,
+        call: ServerToolCall::WebSearch(action),
+        status,
+    })
 }
 
 fn citation(

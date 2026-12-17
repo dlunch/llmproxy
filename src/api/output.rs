@@ -11,7 +11,10 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use crate::{
-    core::{ErrorKind, FinishReason, ProviderEvent, ProxyError, Usage, WebSearchStatus},
+    core::{
+        ErrorKind, FinishReason, ProviderEvent, ProxyError, ServerToolCall, ServerToolStatus,
+        Usage, WebAction,
+    },
     gateway::GatewayStream,
 };
 
@@ -25,11 +28,19 @@ enum Item {
         name: String,
         arguments: String,
     },
-    Search {
+    ServerTool {
         id: String,
-        query: Option<String>,
+        call: ServerToolCall,
         status: &'static str,
     },
+}
+
+/// The OpenAI item type of a hosted tool call and the status it reports while running.
+fn server_tool_kind(call: &ServerToolCall) -> (&'static str, &'static str) {
+    match call {
+        ServerToolCall::WebSearch(_) => ("web_search_call", "searching"),
+        ServerToolCall::CodeInterpreter { .. } => ("code_interpreter_call", "interpreting"),
+    }
 }
 
 enum StreamProtocol {
@@ -46,7 +57,7 @@ struct Output {
     items: Vec<Item>,
     message: Option<usize>,
     calls: HashMap<usize, usize>,
-    searches: HashMap<String, usize>,
+    server_tools: HashMap<String, usize>,
     usage: Option<Usage>,
 }
 
@@ -61,7 +72,7 @@ impl Output {
             items: Vec::new(),
             message: None,
             calls: HashMap::new(),
-            searches: HashMap::new(),
+            server_tools: HashMap::new(),
             usage: None,
         }
     }
@@ -85,10 +96,23 @@ impl Output {
             } => {
                 json!({"id":format!("fc_{}_{}",self.id,index),"type":"function_call","call_id":id,"name":name,"arguments":arguments,"status":status})
             }
-            Item::Search { id, query, status } => {
-                let mut value = json!({"id":id,"type":"web_search_call","status":status});
-                if let Some(query) = query {
-                    value["action"] = json!({"type":"search","query":query});
+            Item::ServerTool { id, call, status } => {
+                let mut value = json!({"id":id,"type":server_tool_kind(call).0,"status":status});
+                match call {
+                    ServerToolCall::WebSearch(None) => {}
+                    ServerToolCall::WebSearch(Some(action)) => {
+                        value["action"] = match action {
+                            WebAction::Search { query } => json!({"type":"search","query":query}),
+                            WebAction::OpenPage { url } => json!({"type":"open_page","url":url}),
+                            WebAction::FindInPage { url, pattern } => {
+                                json!({"type":"find_in_page","url":url,"pattern":pattern})
+                            }
+                        };
+                    }
+                    ServerToolCall::CodeInterpreter { code } => {
+                        value["code"] = json!(code);
+                        value["outputs"] = Value::Null;
+                    }
                 }
                 value
             }
@@ -127,7 +151,7 @@ impl Output {
                     }})));
                 }
                 Item::Function { id, name, arguments } => calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}})),
-                Item::Search { .. } => {}
+                Item::ServerTool { .. } => {}
             }
         }
         let mut message = json!({"role":"assistant"});
@@ -253,33 +277,44 @@ impl Output {
                     events.push(event);
                 }
             }
-            ProviderEvent::WebSearch {
-                id,
-                mut query,
-                status,
-            } => {
-                let index = if let Some(index) = self.searches.get(&id) {
+            ProviderEvent::ServerTool { id, call, status } => {
+                let (kind, running) = server_tool_kind(&call);
+                let status = match status {
+                    ServerToolStatus::InProgress => "in_progress",
+                    ServerToolStatus::Running => running,
+                    ServerToolStatus::Completed => "completed",
+                };
+                let index = if let Some(index) = self.server_tools.get(&id) {
+                    let Item::ServerTool {
+                        call: previous_call,
+                        ..
+                    } = &mut self.items[*index]
+                    else {
+                        unreachable!()
+                    };
+                    // Providers report details once known; later status updates may omit them.
+                    if !matches!(
+                        call,
+                        ServerToolCall::WebSearch(None)
+                            | ServerToolCall::CodeInterpreter { code: None }
+                    ) {
+                        *previous_call = call;
+                    }
                     *index
                 } else {
                     let index = self.items.len();
-                    self.items.push(Item::Search {
+                    self.items.push(Item::ServerTool {
                         id: id.clone(),
-                        query: query.take(),
+                        call,
                         status: "in_progress",
                     });
-                    self.searches.insert(id.clone(), index);
+                    self.server_tools.insert(id.clone(), index);
                     if emit_events {
                         events.push(json!({"type":"response.output_item.added","output_index":index,"item":self.item(index,"in_progress")}));
                     }
                     index
                 };
-                let status = match status {
-                    WebSearchStatus::InProgress => "in_progress",
-                    WebSearchStatus::Searching => "searching",
-                    WebSearchStatus::Completed => "completed",
-                };
-                let Item::Search {
-                    query: previous_query,
+                let Item::ServerTool {
                     status: previous_status,
                     ..
                 } = &mut self.items[index]
@@ -287,11 +322,8 @@ impl Output {
                     unreachable!()
                 };
                 *previous_status = status;
-                if query.is_some() {
-                    *previous_query = query;
-                }
                 if emit_events {
-                    events.push(json!({"type":format!("response.web_search_call.{status}"),"output_index":index,"item_id":id}));
+                    events.push(json!({"type":format!("response.{kind}.{status}"),"output_index":index,"item_id":id}));
                 }
             }
             ProviderEvent::Usage(usage) => self.usage = Some(usage),
@@ -317,7 +349,7 @@ impl Output {
                     events.push(json!({"type":"response.content_part.done","output_index":index,"item_id":format!("msg_{}_{}",self.id,index),"content_index":0,"part":{"type":"output_text","text":text,"annotations":annotations}}));
                 }
                 Item::Function { name, arguments, .. } => events.push(json!({"type":"response.function_call_arguments.done","output_index":index,"item_id":format!("fc_{}_{}",self.id,index),"name":name,"arguments":arguments})),
-                Item::Search { .. } => {}
+                Item::ServerTool { .. } => {}
             }
             events.push(json!({"type":"response.output_item.done","output_index":index,"item":self.item(index,status)}));
         }
@@ -457,7 +489,7 @@ pub(super) async fn chat_stream(
                 ProviderEvent::Citation { url,title,start_index,end_index } => (json!({"annotations":[{"type":"url_citation","url_citation":{"url":url,"title":title,"start_index":start_index,"end_index":end_index}}]}),None),
                 ProviderEvent::Finished(reason) => (json!({}),Some(chat_finish(reason))),
                 ProviderEvent::Usage(_) | ProviderEvent::Image(_) => (Value::Null,None),
-                ProviderEvent::WebSearch { .. } => continue,
+                ProviderEvent::ServerTool { .. } => continue,
             };
             if finish.is_none() {
                 if let Err(error) = output.apply(event, false) {

@@ -14,7 +14,8 @@ use super::parse_usage;
 use crate::{
     core::{
         Content, ContentPart, ErrorKind, EventStream, FinishReason, InferenceRequest, Provider,
-        ProviderEvent, ProviderKind, ProxyError, Role, Tool, ToolChoice, Usage, WebSearchStatus,
+        ProviderEvent, ProviderKind, ProxyError, Role, ServerToolCall, ServerToolStatus, Tool,
+        ToolChoice, Usage, WebAction,
     },
     metrics::{Metrics, Stage},
     store::PgStore,
@@ -193,15 +194,22 @@ impl Provider for AnthropicProvider {
                 message
             })
             .collect();
-        let search_enabled = request
+        let server_tools = request
             .tools
             .iter()
-            .any(|tool| matches!(tool, Tool::WebSearch));
-        let tools: Vec<_> = request
-            .tools
-            .into_iter()
-            .map(|tool| match tool {
-                Tool::WebSearch => json!({"type":"web_search_20250305","name":"web_search"}),
+            .any(|tool| matches!(tool, Tool::WebSearch | Tool::CodeInterpreter));
+        let mut tools = Vec::with_capacity(request.tools.len() + 1);
+        for tool in request.tools {
+            match tool {
+                // Newer web tool versions default to dynamic filtering, which models without
+                // programmatic tool calling reject; these versions work on every model.
+                Tool::WebSearch => tools.extend([
+                    json!({"type":"web_search_20250305","name":"web_search"}),
+                    json!({"type":"web_fetch_20250910","name":"web_fetch"}),
+                ]),
+                Tool::CodeInterpreter => {
+                    tools.push(json!({"type":"code_execution_20260521","name":"code_execution"}))
+                }
                 Tool::Function(function) => {
                     // Unbuffered input keeps the stream moving while a large argument is generated.
                     let mut tool = json!({"name":function.name,"eager_input_streaming":true});
@@ -212,10 +220,10 @@ impl Provider for AnthropicProvider {
                     if let Some(strict) = function.strict {
                         tool["strict"] = Value::Bool(strict);
                     }
-                    tool
+                    tools.push(tool);
                 }
-            })
-            .collect();
+            }
+        }
         let output_limit = request.max_output_tokens;
         let mut body = json!({"model":request.model, "stream":true,
             "max_tokens":output_limit.unwrap_or(DEFAULT_MAX_TOKENS)});
@@ -267,7 +275,7 @@ impl Provider for AnthropicProvider {
         let client = self.client.clone();
         let messages_url = self.messages_url.clone();
         Ok(Box::pin(async_stream::try_stream! {
-            let mut turn = Turn::new(search_enabled);
+            let mut turn = Turn::new(server_tools);
             let mut events = Vec::new();
             loop {
                 let mut lines = FramedRead::new(
@@ -305,13 +313,15 @@ impl Provider for AnthropicProvider {
                     // Resume contract: resend the request with the paused message appended unchanged.
                     let paused = turn.pause()?;
                     body["messages"].as_array_mut().expect("request messages are an array").push(paused);
+                    // Code execution resumes in the container that holds its state.
+                    if let Some(container) = turn.container.take() { body["container"] = container.into(); }
                     if let Some(remaining) = remaining { body["max_tokens"] = remaining.into(); }
                     response = send(&client, &messages_url, &api_key, &body, &cancellation).await?;
                     continue;
                 }
-                // The client protocols cannot carry a deferred search back, and replayed searches must be completed.
-                for id in turn.pending_searches.drain(..) {
-                    yield ProviderEvent::WebSearch { id, query: None, status: WebSearchStatus::Completed };
+                // The client protocols cannot carry a deferred server tool call back, and replayed calls must be completed.
+                for (id, call) in turn.pending.drain(..) {
+                    yield ProviderEvent::ServerTool { id, call, status: ServerToolStatus::Completed };
                 }
                 let finish = match stop_reason.as_deref() {
                     Some("end_turn" | "stop_sequence") => FinishReason::Stop,
@@ -383,7 +393,8 @@ struct Turn {
     blocks: Vec<Block>,
     text_characters: usize,
     tool_calls: usize,
-    pending_searches: Vec<String>,
+    pending: Vec<(String, ServerToolCall)>,
+    container: Option<String>,
     message_usage: Value,
     usage: Usage,
     stop_reason: Option<String>,
@@ -405,8 +416,9 @@ enum BlockKind {
         index: usize,
         arguments: bool,
     },
-    WebSearch {
+    ServerTool {
         id: String,
+        name: String,
     },
     Other,
 }
@@ -418,7 +430,8 @@ impl Turn {
             blocks: Vec::new(),
             text_characters: 0,
             tool_calls: 0,
-            pending_searches: Vec::new(),
+            pending: Vec::new(),
+            container: None,
             message_usage: Value::Null,
             usage: Usage::default(),
             stop_reason: None,
@@ -464,31 +477,39 @@ impl Turn {
                             arguments: false,
                         }
                     }
-                    Some("server_tool_use") if block["name"] == "web_search" => {
-                        let id = block["id"]
-                            .as_str()
-                            .ok_or_else(|| invalid("Invalid Anthropic web search"))?
-                            .to_owned();
-                        events.push(ProviderEvent::WebSearch {
-                            id: id.clone(),
-                            query: None,
-                            status: WebSearchStatus::InProgress,
-                        });
-                        self.pending_searches.push(id.clone());
-                        BlockKind::WebSearch { id }
+                    Some("server_tool_use") => {
+                        let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str())
+                        else {
+                            return Err(invalid("Invalid Anthropic server tool call"));
+                        };
+                        match server_tool_call(name, None) {
+                            Some(call) => {
+                                self.pending.push((id.to_owned(), call.clone()));
+                                events.push(ProviderEvent::ServerTool {
+                                    id: id.to_owned(),
+                                    call,
+                                    status: ServerToolStatus::InProgress,
+                                });
+                                BlockKind::ServerTool {
+                                    id: id.to_owned(),
+                                    name: name.to_owned(),
+                                }
+                            }
+                            None => BlockKind::Other,
+                        }
                     }
-                    // Failed searches carry an error object instead of results; the turn still continues.
-                    Some("web_search_tool_result") => {
-                        let id = block["tool_use_id"]
-                            .as_str()
-                            .ok_or_else(|| invalid("Invalid Anthropic web search result"))?
-                            .to_owned();
-                        self.pending_searches.retain(|pending| *pending != id);
-                        events.push(ProviderEvent::WebSearch {
-                            id,
-                            query: None,
-                            status: WebSearchStatus::Completed,
-                        });
+                    // Failed server tools carry an error object instead of results; the turn still continues.
+                    Some(kind) if kind.ends_with("_tool_result") => {
+                        if let Some(position) = block["tool_use_id"].as_str().and_then(|id| {
+                            self.pending.iter().position(|(pending, _)| pending == id)
+                        }) {
+                            let (id, call) = self.pending.remove(position);
+                            events.push(ProviderEvent::ServerTool {
+                                id,
+                                call,
+                                status: ServerToolStatus::Completed,
+                            });
+                        }
                         BlockKind::Other
                     }
                     _ => BlockKind::Other,
@@ -519,7 +540,7 @@ impl Turn {
                         let Value::String(fragment) = delta["partial_json"].take() else {
                             return Err(invalid("Invalid Anthropic tool input delta"));
                         };
-                        if block.replay.is_some() || matches!(kind, BlockKind::WebSearch { .. }) {
+                        if block.replay.is_some() || matches!(kind, BlockKind::ServerTool { .. }) {
                             if block.input.len() + fragment.len() > MAX_FRAME_BYTES {
                                 return Err(invalid("Anthropic tool input too large"));
                             }
@@ -605,14 +626,15 @@ impl Turn {
                         name: None,
                         arguments: "{}".into(),
                     }),
-                    BlockKind::WebSearch { id } => events.push(ProviderEvent::WebSearch {
-                        id: id.clone(),
-                        query: input
-                            .as_ref()
-                            .and_then(|input| input["query"].as_str())
-                            .map(str::to_owned),
-                        status: WebSearchStatus::Searching,
-                    }),
+                    BlockKind::ServerTool { id, name } => {
+                        if let Some(call) = server_tool_call(name, input.as_ref()) {
+                            events.push(ProviderEvent::ServerTool {
+                                id: id.clone(),
+                                call,
+                                status: ServerToolStatus::Running,
+                            });
+                        }
+                    }
                     _ => {}
                 }
                 if let (Some(replay), Some(input)) = (&mut block.replay, input) {
@@ -622,6 +644,9 @@ impl Turn {
             Some("message_delta") => {
                 if let Some(reason) = event["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(reason.to_owned());
+                }
+                if let Some(container) = event["delta"]["container"]["id"].as_str() {
+                    self.container = Some(container.to_owned());
                 }
                 // Counters are cumulative, and each supplied counter replaces only itself.
                 if let (Value::Object(current), Value::Object(usage)) =
@@ -682,6 +707,32 @@ impl Turn {
         message["content"] = Value::Array(content);
         Ok(message)
     }
+}
+
+/// Maps a server tool to its OpenAI equivalent, with the details its input carries.
+fn server_tool_call(name: &str, input: Option<&Value>) -> Option<ServerToolCall> {
+    let field = |field: &str| {
+        input
+            .and_then(|input| input[field].as_str())
+            .map(str::to_owned)
+    };
+    Some(match name {
+        "web_search" => {
+            ServerToolCall::WebSearch(field("query").map(|query| WebAction::Search { query }))
+        }
+        "web_fetch" => {
+            ServerToolCall::WebSearch(field("url").map(|url| WebAction::OpenPage { url }))
+        }
+        "bash_code_execution" => ServerToolCall::CodeInterpreter {
+            code: field("command"),
+        },
+        "code_execution" => ServerToolCall::CodeInterpreter {
+            code: field("code"),
+        },
+        // File operations in the code execution sandbox carry no code.
+        "text_editor_code_execution" => ServerToolCall::CodeInterpreter { code: None },
+        _ => return None,
+    })
 }
 
 fn append(replay: &mut Option<Value>, field: &str, text: &str) {

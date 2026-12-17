@@ -97,7 +97,9 @@ pub struct FunctionDefinition {
 
 pub enum Tool {
     Function(FunctionDefinition),
+    /// Web search that can also open the pages it finds, like OpenAI's tool.
     WebSearch,
+    CodeInterpreter,
 }
 
 pub enum ToolChoice {
@@ -113,10 +115,25 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
-pub enum WebSearchStatus {
+pub enum ServerToolStatus {
     InProgress,
-    Searching,
+    /// Searching or interpreting, depending on the tool.
+    Running,
     Completed,
+}
+
+#[derive(Clone)]
+pub enum WebAction {
+    Search { query: String },
+    OpenPage { url: String },
+    FindInPage { url: String, pattern: String },
+}
+
+/// A provider-hosted tool call; details are `None` until the provider reports them.
+#[derive(Clone)]
+pub enum ServerToolCall {
+    WebSearch(Option<WebAction>),
+    CodeInterpreter { code: Option<String> },
 }
 
 #[derive(Clone, Copy, Default)]
@@ -143,10 +160,10 @@ pub enum ProviderEvent {
         name: Option<String>,
         arguments: String,
     },
-    WebSearch {
+    ServerTool {
         id: String,
-        query: Option<String>,
-        status: WebSearchStatus,
+        call: ServerToolCall,
+        status: ServerToolStatus,
     },
     Citation {
         url: String,

@@ -6,8 +6,8 @@ use futures_util::StreamExt;
 use llmproxy::{
     core::{
         Content, ContentPart, ErrorKind, FinishReason, FunctionDefinition, InferenceRequest,
-        Message, Provider, ProviderEvent, ProviderKind, Role, Tool, ToolCall, ToolChoice,
-        WebSearchStatus,
+        Message, Provider, ProviderEvent, ProviderKind, Role, ServerToolCall, ServerToolStatus,
+        Tool, ToolCall, ToolChoice, WebAction,
     },
     providers::claude::{ClaudeAuth, ClaudeProvider},
     store::PgStore,
@@ -423,18 +423,18 @@ async fn parallel_function_handoff_preserves_calls_and_cumulative_search_usage()
                     value.cost_usd,
                 ))
             }
-            ProviderEvent::WebSearch {
+            ProviderEvent::ServerTool {
                 id,
-                query,
-                status: WebSearchStatus::Searching,
+                call: ServerToolCall::WebSearch(Some(WebAction::Search { query })),
+                status: ServerToolStatus::Running,
             } => {
                 assert_eq!(id, "search-1");
-                assert_eq!(query.as_deref(), Some("forecast"));
+                assert_eq!(query, "forecast");
                 search_started = true;
             }
-            ProviderEvent::WebSearch {
+            ProviderEvent::ServerTool {
                 id,
-                status: WebSearchStatus::Completed,
+                status: ServerToolStatus::Completed,
                 ..
             } => {
                 assert_eq!(id, "search-1");
