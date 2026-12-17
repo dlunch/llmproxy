@@ -108,7 +108,7 @@ async fn respond(captured: Captured, headers: HeaderMap, body: Value) -> Respons
             events.push(json!({"type":"content_block_start","index":4,"content_block":{"type":"server_tool_use","id":"srvtoolu_2","name":"web_fetch","input":{}}}));
             events.push(json!({"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"url\":\"https://rust-lang.org/learn\"}"}}));
             events.push(json!({"type":"content_block_stop","index":4}));
-            events.push(json!({"type":"content_block_start","index":5,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_fetch_result","url":"https://rust-lang.org/learn","content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":"Learn"}}}}}));
+            events.push(json!({"type":"content_block_start","index":5,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_fetch_tool_result_error","error_code":"too_many_requests"}}}));
             events.push(json!({"type":"content_block_stop","index":5}));
             events.push(json!({"type":"content_block_start","index":6,"content_block":{"type":"server_tool_use","id":"srvtoolu_3","name":"bash_code_execution","input":{}}}));
             events.push(json!({"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"echo 1\"}"}}));
@@ -496,6 +496,7 @@ async fn resumes_paused_server_tools_with_citations() {
                     ServerToolStatus::InProgress => "in_progress",
                     ServerToolStatus::Running => "running",
                     ServerToolStatus::Completed => "completed",
+                    ServerToolStatus::Failed => "failed",
                 };
                 searches.push(format!("{id} {status}{detail}"));
             }
@@ -526,7 +527,7 @@ async fn resumes_paused_server_tools_with_citations() {
             "srvtoolu_1 completed",
             "srvtoolu_2 in_progress",
             "srvtoolu_2 running open https://rust-lang.org/learn",
-            "srvtoolu_2 completed",
+            "srvtoolu_2 failed",
             "srvtoolu_3 in_progress",
             "srvtoolu_3 running code echo 1",
             "srvtoolu_3 completed",
@@ -563,7 +564,7 @@ async fn resumes_paused_server_tools_with_citations() {
             {"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://rust-lang.org","title":"Rust","encrypted_content":"opaque"}]},
             {"type":"text","text":"Rust 1","citations":[{"type":"web_search_result_location","url":"https://rust-lang.org","title":"Rust","encrypted_index":"idx","cited_text":"Rust"}]},
             {"type":"server_tool_use","id":"srvtoolu_2","name":"web_fetch","input":{"url":"https://rust-lang.org/learn"}},
-            {"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_fetch_result","url":"https://rust-lang.org/learn","content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":"Learn"}}}},
+            {"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_fetch_tool_result_error","error_code":"too_many_requests"}},
             {"type":"server_tool_use","id":"srvtoolu_3","name":"bash_code_execution","input":{"command":"echo 1"}},
             {"type":"bash_code_execution_tool_result","tool_use_id":"srvtoolu_3","content":{"type":"bash_code_execution_result","stdout":"1\n","stderr":"","return_code":0,"content":[]}}]})
         );

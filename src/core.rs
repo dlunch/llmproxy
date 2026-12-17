@@ -120,6 +120,7 @@ pub enum ServerToolStatus {
     /// Searching or interpreting, depending on the tool.
     Running,
     Completed,
+    Failed,
 }
 
 #[derive(Clone)]

@@ -283,6 +283,7 @@ impl Output {
                     ServerToolStatus::InProgress => "in_progress",
                     ServerToolStatus::Running => running,
                     ServerToolStatus::Completed => "completed",
+                    ServerToolStatus::Failed => "failed",
                 };
                 let index = if let Some(index) = self.server_tools.get(&id) {
                     let Item::ServerTool {

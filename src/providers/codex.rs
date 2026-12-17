@@ -903,6 +903,7 @@ fn search_item(item: &Value) -> Result<ProviderEvent, ProxyError> {
         Some("in_progress") => ServerToolStatus::InProgress,
         Some("searching") => ServerToolStatus::Running,
         Some("completed") => ServerToolStatus::Completed,
+        Some("failed") => ServerToolStatus::Failed,
         _ => {
             return Err(ProxyError::new(
                 ErrorKind::Upstream,

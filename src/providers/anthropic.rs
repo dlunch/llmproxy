@@ -504,11 +504,14 @@ impl Turn {
                             self.pending.iter().position(|(pending, _)| pending == id)
                         }) {
                             let (id, call) = self.pending.remove(position);
-                            events.push(ProviderEvent::ServerTool {
-                                id,
-                                call,
-                                status: ServerToolStatus::Completed,
-                            });
+                            let status = match block["content"]["error_code"].as_str() {
+                                Some(error_code) => {
+                                    tracing::warn!(event = "server_tool_error", tool_use_id = %id, result_type = kind, error_code);
+                                    ServerToolStatus::Failed
+                                }
+                                None => ServerToolStatus::Completed,
+                            };
+                            events.push(ProviderEvent::ServerTool { id, call, status });
                         }
                         BlockKind::Other
                     }
