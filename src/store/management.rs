@@ -328,7 +328,7 @@ impl PgStore {
         self.owned_provider(account_id, id).await
     }
 
-    pub async fn save_anthropic_api_key(&self, id: &str, api_key: &str) -> Result<(), ProxyError> {
+    pub async fn save_api_key(&self, id: &str, api_key: &str) -> Result<(), ProxyError> {
         // A new key is a new login, which clears any rejection of the previous key.
         sqlx::query("WITH login AS (UPDATE provider_instances SET login_generation=login_generation+1 WHERE id=$1) INSERT INTO provider_credentials(provider_id,access_token) VALUES ($1,$2) ON CONFLICT(provider_id) DO UPDATE SET access_token=EXCLUDED.access_token,updated_at=now()")
             .bind(id).bind(api_key).execute(&self.pool).await?;

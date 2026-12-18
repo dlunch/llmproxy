@@ -32,6 +32,7 @@ fn missing_credentials(kind: ProviderKind) -> ProxyError {
         ProviderKind::Codex => "Codex credentials unavailable",
         ProviderKind::Claude => "Claude subscription credentials are not configured",
         ProviderKind::Anthropic => "Anthropic API key is not configured",
+        ProviderKind::OpenAi => "OpenAI API key is not configured",
     };
     ProxyError::new(ErrorKind::UpstreamAuth, message)
 }

@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt};
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, Response};
 use serde_json::{Value, json};
 use tokio_util::{
     codec::{FramedRead, LinesCodec, LinesCodecError},
@@ -10,14 +10,14 @@ use tokio_util::{
     sync::CancellationToken,
 };
 
-use super::parse_usage;
+use super::{check_api_response, parse_usage, read_credentials};
 use crate::{
     core::{
         Content, ContentPart, ErrorKind, EventStream, FinishReason, InferenceRequest, Provider,
         ProviderEvent, ProviderKind, ProxyError, Role, ServerToolCall, ServerToolStatus, Tool,
         ToolChoice, Usage, WebAction,
     },
-    metrics::{Metrics, Stage},
+    metrics::Metrics,
     store::PgStore,
 };
 
@@ -249,16 +249,16 @@ impl Provider for AnthropicProvider {
             ToolChoice::Required => body["tool_choice"] = json!({"type":"any"}),
             ToolChoice::Function(name) => body["tool_choice"] = json!({"type":"tool","name":name}),
         }
-        if cancellation.is_cancelled() {
-            return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled"));
-        }
-        let timer = self.metrics.time_stage(Stage::CredentialRead);
-        let loaded = tokio::select! {
-            _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
-            result = self.store.credentials(provider_id, ProviderKind::Anthropic) => result,
-        };
-        drop(timer);
-        let api_key = loaded?.access_token.ok_or_else(|| {
+        let api_key = read_credentials(
+            &self.store,
+            &self.metrics,
+            provider_id,
+            ProviderKind::Anthropic,
+            &cancellation,
+        )
+        .await?
+        .access_token
+        .ok_or_else(|| {
             ProxyError::new(
                 ErrorKind::UpstreamAuth,
                 "Anthropic API key is not configured",
@@ -385,46 +385,12 @@ async fn send(
     body: &Value,
     cancellation: &CancellationToken,
 ) -> Result<Response, ProxyError> {
-    let mut response = tokio::select! {
+    let response = tokio::select! {
         _ = cancellation.cancelled() => return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
         response = client.post(url).header("x-api-key", api_key).header("anthropic-version", API_VERSION)
             .json(body).send() => response.map_err(|_| ProxyError::new(ErrorKind::Upstream, "Anthropic request failed"))?,
     };
-    match response.status() {
-        status if status.is_success() => return Ok(response),
-        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {}
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            return Err(ProxyError::new(
-                ErrorKind::CredentialsRejected,
-                "Anthropic rejected the API key",
-            ));
-        }
-        StatusCode::TOO_MANY_REQUESTS => {
-            return Err(ProxyError::new(
-                ErrorKind::QuotaExceeded,
-                "Anthropic rate limit reached",
-            ));
-        }
-        _ => {
-            return Err(ProxyError::new(
-                ErrorKind::Upstream,
-                "Anthropic request rejected",
-            ));
-        }
-    }
-    // Only an invalid request forwards the upstream explanation to the client.
-    let mut error = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
-        if error.len() + chunk.len() > MAX_FRAME_BYTES {
-            break;
-        }
-        error.extend_from_slice(&chunk);
-    }
-    let message = serde_json::from_slice::<Value>(&error)
-        .ok()
-        .and_then(|error| error["error"]["message"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| "Anthropic rejected the request".into());
-    Err(ProxyError::new(ErrorKind::InvalidRequest, message))
+    check_api_response(response, "Anthropic").await
 }
 
 /// Converts one client turn, including its pause_turn resumes, into provider events.

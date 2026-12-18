@@ -17,12 +17,13 @@ pub struct AccountUsage {
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, serde::Deserialize, serde::Serialize, sqlx::Type)]
-#[serde(rename_all = "snake_case")]
-#[sqlx(type_name = "text", rename_all = "snake_case")]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
 pub enum ProviderKind {
     Codex,
     Claude,
     Anthropic,
+    OpenAi,
 }
 
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize, sqlx::Type)]

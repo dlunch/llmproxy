@@ -320,7 +320,7 @@ async fn save_api_key(
 ) -> Result<Json<ManagedProvider>, ProxyError> {
     let body = read_json(body)?;
     let api_key = body.api_key.trim();
-    // The key is sent verbatim as the x-api-key header value.
+    // The key is sent verbatim in an HTTP header.
     if api_key.is_empty()
         || api_key.len() > 1024
         || !api_key.bytes().all(|byte| byte.is_ascii_graphic())
@@ -331,13 +331,16 @@ async fn save_api_key(
         ));
     }
     let provider = state.store.owned_provider(account_id, &id).await?;
-    if provider.kind != ProviderKind::Anthropic {
+    if !matches!(
+        provider.kind,
+        ProviderKind::Anthropic | ProviderKind::OpenAi
+    ) {
         return Err(ProxyError::new(
             ErrorKind::InvalidRequest,
-            "Only Anthropic API providers accept an API key",
+            "This provider does not accept an API key",
         ));
     }
-    state.store.save_anthropic_api_key(&id, api_key).await?;
+    state.store.save_api_key(&id, api_key).await?;
     Ok(Json(ManagedProvider {
         authenticated: true,
         credentials_rejected: false,

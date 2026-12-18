@@ -1,18 +1,20 @@
 pub mod anthropic;
 pub mod claude;
 pub mod codex;
+pub mod openai;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
-use reqwest::Response;
+use reqwest::{Response, StatusCode};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     core::{ErrorKind, Provider, ProviderKind, ProxyError, Usage},
-    store::PgStore,
+    metrics::{Metrics, Stage},
+    store::{PgStore, ProviderCredentials},
 };
 
 pub async fn maintain_credentials(
@@ -72,6 +74,62 @@ pub async fn maintain_credentials(
             })
             .await;
     }
+}
+
+async fn read_credentials(
+    store: &PgStore,
+    metrics: &Metrics,
+    provider_id: &str,
+    kind: ProviderKind,
+    cancellation: &CancellationToken,
+) -> Result<ProviderCredentials, ProxyError> {
+    let _timer = metrics.time_stage(Stage::CredentialRead);
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
+        result = store.credentials(provider_id, kind) => result,
+    }
+}
+
+async fn check_api_response(
+    mut response: Response,
+    provider: &str,
+) -> Result<Response, ProxyError> {
+    match response.status() {
+        status if status.is_success() => return Ok(response),
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {}
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            return Err(ProxyError::new(
+                ErrorKind::CredentialsRejected,
+                format!("{provider} rejected the API key"),
+            ));
+        }
+        StatusCode::TOO_MANY_REQUESTS => {
+            return Err(ProxyError::new(
+                ErrorKind::QuotaExceeded,
+                format!("{provider} rate limit reached"),
+            ));
+        }
+        _ => {
+            return Err(ProxyError::new(
+                ErrorKind::Upstream,
+                format!("{provider} request rejected"),
+            ));
+        }
+    }
+    // Only an invalid request forwards the upstream explanation to the client.
+    let mut error = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if error.len() + chunk.len() > 1024 * 1024 {
+            break;
+        }
+        error.extend_from_slice(&chunk);
+    }
+    let message = serde_json::from_slice::<Value>(&error)
+        .ok()
+        .and_then(|error| error["error"]["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{provider} rejected the request"));
+    Err(ProxyError::new(ErrorKind::InvalidRequest, message))
 }
 
 pub(crate) fn credentials_need_refresh(

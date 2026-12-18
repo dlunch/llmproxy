@@ -10,8 +10,9 @@ use llmproxy::{
     providers::{
         anthropic::AnthropicProvider,
         claude::{ClaudeAuth, ClaudeProvider},
-        codex::{CodexAuth, CodexProvider},
+        codex::CodexAuth,
         maintain_credentials,
+        openai::{OpenAiAuth, OpenAiProvider},
     },
     store::PgStore,
 };
@@ -81,11 +82,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let providers = HashMap::<ProviderKind, Arc<dyn Provider>>::from([
         (
             ProviderKind::Codex,
-            Arc::new(CodexProvider::new(
+            Arc::new(OpenAiProvider::new(
                 store.clone(),
                 client.clone(),
-                codex_auth,
+                OpenAiAuth::Codex(codex_auth),
                 "https://chatgpt.com/backend-api/codex",
+                metrics.clone(),
+            )) as Arc<dyn Provider>,
+        ),
+        (
+            ProviderKind::OpenAi,
+            Arc::new(OpenAiProvider::new(
+                store.clone(),
+                client.clone(),
+                OpenAiAuth::ApiKey,
+                "https://api.openai.com/v1",
                 metrics.clone(),
             )) as Arc<dyn Provider>,
         ),

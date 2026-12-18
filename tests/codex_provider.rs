@@ -84,7 +84,7 @@ use llmproxy::{
         InferenceRequest, Message, Provider, ProviderEvent, ProviderKind, Role, ServerToolCall,
         ServerToolStatus, Tool, ToolCall, ToolChoice, WebAction,
     },
-    providers::codex::CodexProvider,
+    providers::openai::{OpenAiAuth, OpenAiProvider},
     store::PgStore,
 };
 use std::sync::{
@@ -293,10 +293,10 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
         .build()
         .unwrap();
     let metrics = Arc::new(llmproxy::metrics::Metrics::default());
-    let provider = Arc::new(CodexProvider::new(
+    let provider = Arc::new(OpenAiProvider::new(
         store.clone(),
         client.clone(),
-        CodexAuth::new(client.clone(), url.clone()),
+        OpenAiAuth::Codex(CodexAuth::new(client.clone(), url.clone())),
         &url,
         metrics.clone(),
     ));
@@ -305,10 +305,10 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
         .connect_with((*pool.connect_options()).clone())
         .await
         .unwrap();
-    let second_provider = CodexProvider::new(
+    let second_provider = OpenAiProvider::new(
         PgStore::new(second_pool.clone()),
         client.clone(),
-        CodexAuth::new(client, url.clone()),
+        OpenAiAuth::Codex(CodexAuth::new(client, url.clone())),
         &url,
         metrics.clone(),
     );
@@ -780,10 +780,10 @@ async fn codex_image_requests_forward_options_and_map_upstream_results() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = reqwest::Client::new();
-    let provider = CodexProvider::new(
+    let provider = OpenAiProvider::new(
         store.clone(),
         client.clone(),
-        CodexAuth::new(client, url.clone()),
+        OpenAiAuth::Codex(CodexAuth::new(client, url.clone())),
         &url,
         Arc::new(llmproxy::metrics::Metrics::default()),
     );
@@ -827,18 +827,24 @@ async fn codex_image_requests_forward_options_and_map_upstream_results() {
             Ok(ProviderEvent::Finished(FinishReason::Stop))
         ] if data == "ZWRpdA=="
     ));
-    for (model, kind) in [
-        ("rate-limited", ErrorKind::QuotaExceeded),
-        ("empty", ErrorKind::Upstream),
-    ] {
-        let mut stream = provider
-            .generate_image(&provider_id, image(model), CancellationToken::new())
-            .await
-            .unwrap();
-        let error = stream.next().await.unwrap().err().unwrap();
-        assert_eq!(error.kind.as_str(), kind.as_str(), "{model}");
-        assert!(!error.message.contains("SECRET"));
-    }
+    let error = provider
+        .generate_image(
+            &provider_id,
+            image("rate-limited"),
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error.kind, ErrorKind::QuotaExceeded));
+    assert!(!error.message.contains("SECRET"));
+    let mut stream = provider
+        .generate_image(&provider_id, image("empty"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(stream.next().await, Some(Err(error)) if matches!(error.kind, ErrorKind::Upstream))
+    );
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&admin)
