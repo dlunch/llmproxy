@@ -274,7 +274,6 @@ impl Provider for OpenAiProvider {
                 Role::System if public_api => ("system", "input_text"),
                 Role::System | Role::Developer => ("developer", "input_text"),
                 Role::User => ("user", "input_text"),
-                Role::Assistant if public_api => ("assistant", "input_text"),
                 Role::Assistant => ("assistant", "output_text"),
                 Role::Tool => unreachable!(),
             };
