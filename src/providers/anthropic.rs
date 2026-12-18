@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt};
@@ -274,7 +274,9 @@ impl Provider for AnthropicProvider {
         .await?;
         let client = self.client.clone();
         let messages_url = self.messages_url.clone();
+        let provider_id = provider_id.to_owned();
         Ok(Box::pin(async_stream::try_stream! {
+            let mut progress = StreamProgress { provider_id, last_line_at: Instant::now(), last_event: String::new(), finished: false };
             let mut turn = Turn::new(server_tools);
             let mut events = Vec::new();
             loop {
@@ -293,6 +295,7 @@ impl Provider for AnthropicProvider {
                             None => Err(ProxyError::new(ErrorKind::Upstream, "Anthropic stream ended before the message stopped")),
                         },
                     }?;
+                    progress.last_line_at = Instant::now();
                     if let Some(value) = line.strip_prefix("data:") {
                         if data.len() + value.len() >= MAX_FRAME_BYTES {
                             Err(ProxyError::new(ErrorKind::Upstream, "Anthropic stream event too large"))?;
@@ -303,6 +306,7 @@ impl Provider for AnthropicProvider {
                         let event = serde_json::from_str(&data)
                             .map_err(|_| ProxyError::new(ErrorKind::Upstream, "Malformed Anthropic stream event"))?;
                         data.clear();
+                        progress.record(&event);
                         turn.apply(event, &mut events)?;
                         for event in events.drain(..) { yield event; }
                     }
@@ -317,6 +321,7 @@ impl Provider for AnthropicProvider {
                     if let Some(container) = turn.container.take() { body["container"] = container.into(); }
                     if let Some(remaining) = remaining { body["max_tokens"] = remaining.into(); }
                     response = send(&client, &messages_url, &api_key, &body, &cancellation).await?;
+                    progress.last_line_at = Instant::now();
                     continue;
                 }
                 // The client protocols cannot carry a deferred server tool call back, and replayed calls must be completed.
@@ -330,10 +335,46 @@ impl Provider for AnthropicProvider {
                     Some("refusal") => Err(ProxyError::new(ErrorKind::Upstream, "Anthropic declined to complete the request"))?,
                     _ => Err(ProxyError::new(ErrorKind::Upstream, "Unexpected Anthropic stop reason"))?,
                 };
+                progress.finished = true;
                 yield ProviderEvent::Finished(finish);
                 break;
             }
         }))
+    }
+}
+
+/// Records upstream stream activity so an unfinished stream reports whether upstream went silent.
+struct StreamProgress {
+    provider_id: String,
+    last_line_at: Instant,
+    /// Type of the last upstream event, with its delta type when it has one.
+    last_event: String,
+    finished: bool,
+}
+
+impl StreamProgress {
+    fn record(&mut self, event: &Value) {
+        self.last_event.clear();
+        self.last_event
+            .push_str(event["type"].as_str().unwrap_or_default());
+        if let Some(delta) = event["delta"]["type"].as_str() {
+            self.last_event.push(':');
+            self.last_event.push_str(delta);
+        }
+    }
+}
+
+impl Drop for StreamProgress {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        tracing::warn!(
+            provider_id = self.provider_id,
+            idle_ms = self.last_line_at.elapsed().as_millis() as u64,
+            last_event = self.last_event,
+            "Anthropic stream ended before completion"
+        );
     }
 }
 
