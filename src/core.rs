@@ -38,6 +38,7 @@ pub struct RoutingContext {
     pub strategy: RoutingStrategy,
 }
 
+#[derive(Clone)]
 pub struct Message {
     pub role: Role,
     pub content: Vec<ContentPart>,
@@ -45,17 +46,20 @@ pub struct Message {
     pub tool_call_id: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct ContentPart {
     pub content: Content,
     /// Client-supplied prompt cache breakpoint, forwarded verbatim to providers that support it.
     pub cache_control: Option<serde_json::Value>,
 }
 
+#[derive(Clone)]
 pub enum Content {
     Text(String),
     Image(String),
 }
 
+#[derive(Clone)]
 pub enum Role {
     System,
     Developer,
@@ -64,6 +68,7 @@ pub enum Role {
     Tool,
 }
 
+#[derive(Clone)]
 pub struct InferenceRequest {
     pub model: String,
     pub messages: Vec<Message>,
@@ -78,6 +83,7 @@ pub struct InferenceRequest {
     pub prompt_cache_key: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct ImageRequest {
     pub model: String,
     pub prompt: String,
@@ -88,6 +94,7 @@ pub struct ImageRequest {
     pub background: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct FunctionDefinition {
     pub name: String,
     pub description: Option<String>,
@@ -95,6 +102,7 @@ pub struct FunctionDefinition {
     pub strict: Option<bool>,
 }
 
+#[derive(Clone)]
 pub enum Tool {
     Function(FunctionDefinition),
     /// Web search that can also open the pages it finds, like OpenAI's tool.
@@ -102,6 +110,7 @@ pub enum Tool {
     CodeInterpreter,
 }
 
+#[derive(Clone)]
 pub enum ToolChoice {
     Auto,
     None,
@@ -109,6 +118,7 @@ pub enum ToolChoice {
     Function(String),
 }
 
+#[derive(Clone)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,

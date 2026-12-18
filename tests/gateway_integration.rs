@@ -5,8 +5,8 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use llmproxy::{
     core::{
-        Content, ContentPart, EventStream, FinishReason, InferenceRequest, Message, Provider,
-        ProviderEvent, ProxyError, Role, Usage,
+        Content, ContentPart, ErrorKind, EventStream, FinishReason, InferenceRequest, Message,
+        Provider, ProviderEvent, ProxyError, Role, Usage,
     },
     gateway::{ConfiguredPolicy, Gateway, Route, RoutingPolicy},
     metrics::Metrics,
@@ -62,6 +62,8 @@ impl Provider for FakeProvider {
         };
         if text == "wait" {
             std::future::pending().await
+        } else if text == "quota" && request.model == "a" {
+            Err(ProxyError::new(ErrorKind::QuotaExceeded, "Quota exhausted"))
         } else if text == "oversized-tool" {
             Ok(Box::pin(futures_util::stream::iter([
                 Ok(ProviderEvent::ToolCallDelta {
@@ -338,6 +340,24 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
         assert_eq!(usage, (Some(1), cost));
         assert!(stats.6.is_some_and(|latency| latency >= 0.0));
     }
+    let mut rerouted = gateway
+        .execute(principal(), request("quota"), std::time::Instant::now())
+        .await
+        .unwrap();
+    let rerouted_id = rerouted.request_id;
+    assert!(
+        matches!(rerouted.next().await.unwrap().unwrap(), ProviderEvent::TextDelta(text) if text == "b")
+    );
+    while let Some(event) = rerouted.next().await {
+        event.unwrap();
+    }
+    let row: (String, String) =
+        sqlx::query_as("SELECT provider_id,outcome FROM requests WHERE id=$1")
+            .bind(rerouted_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, (b.clone(), "succeeded".into()));
     store
         .save_quota(
             &a,
@@ -417,7 +437,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
     futures_util::future::join_all(concurrent).await;
     let states = store.provider_states(account_id).await.unwrap();
     assert_eq!(states.len(), 2);
-    assert_eq!(states.iter().map(|s| s.accumulated_tokens).sum::<u64>(), 35);
+    assert_eq!(states.iter().map(|s| s.accumulated_tokens).sum::<u64>(), 40);
     assert_eq!(
         states
             .iter()
@@ -574,7 +594,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
         .unwrap()
         .0
         .usage;
-    assert_eq!(usage.input_tokens + usage.output_tokens, 42);
+    assert_eq!(usage.input_tokens + usage.output_tokens, 47);
     let mut timed_with_usage = gateway
         .execute(
             principal(),
@@ -625,7 +645,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
         .unwrap()
         .0
         .usage;
-    assert_eq!(usage.input_tokens + usage.output_tokens, 46);
+    assert_eq!(usage.input_tokens + usage.output_tokens, 51);
     let totals_match: bool = sqlx::query_scalar("SELECT p.input_tokens=COALESCE(sum(r.input_tokens),0) AND p.output_tokens=COALESCE(sum(r.output_tokens),0) FROM provider_instances p LEFT JOIN requests r ON r.provider_id=p.id WHERE p.id=$1 GROUP BY p.id")
         .bind(&b).fetch_one(&pool).await.unwrap();
     assert!(totals_match);

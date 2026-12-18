@@ -133,7 +133,7 @@ impl Drop for GatewayStream {
 
 pub struct Gateway {
     store: PgStore,
-    providers: HashMap<ProviderKind, Arc<dyn Provider>>,
+    providers: Arc<HashMap<ProviderKind, Arc<dyn Provider>>>,
     policy: Arc<dyn RoutingPolicy>,
     metrics: Arc<Metrics>,
     concurrency: Arc<Semaphore>,
@@ -152,7 +152,7 @@ impl Gateway {
     ) -> Self {
         Self {
             store,
-            providers,
+            providers: Arc::new(providers),
             policy,
             metrics,
             concurrency: Arc::new(Semaphore::new(max_concurrent)),
@@ -170,9 +170,10 @@ impl Gateway {
         let model = std::mem::take(&mut request.model);
         self.run(
             principal,
-            &model,
+            model,
+            request,
             started,
-            |provider, provider_id, upstream_model, cancellation| {
+            |provider, provider_id, upstream_model, mut request, cancellation| {
                 Box::pin(async move {
                     request.model = upstream_model;
                     provider.infer(&provider_id, request, cancellation).await
@@ -191,9 +192,10 @@ impl Gateway {
         let model = std::mem::take(&mut request.model);
         self.run(
             principal,
-            &model,
+            model,
+            request,
             started,
-            |provider, provider_id, upstream_model, cancellation| {
+            |provider, provider_id, upstream_model, mut request, cancellation| {
                 Box::pin(async move {
                     request.model = upstream_model;
                     provider
@@ -205,18 +207,21 @@ impl Gateway {
         .await
     }
 
-    async fn run(
+    async fn run<R: Clone + Send + 'static>(
         &self,
         principal: Principal,
-        model: &str,
+        model: String,
+        request: R,
         started: Instant,
-        call: impl FnOnce(
+        call: impl Fn(
             Arc<dyn Provider>,
             String,
             String,
+            R,
             CancellationToken,
         ) -> BoxFuture<'static, Result<EventStream, ProxyError>>
         + Send
+        + Sync
         + 'static,
     ) -> Result<GatewayStream, ProxyError> {
         let permit = self.concurrency.clone().try_acquire_owned().map_err(|_| {
@@ -225,12 +230,12 @@ impl Gateway {
         let routing_timer = self.metrics.time_stage(Stage::Routing);
         let (states, (context, mut routes)) = tokio::try_join!(
             self.store.provider_states(principal.account_id),
-            self.store.routing_snapshot(principal.account_id, model),
+            self.store.routing_snapshot(principal.account_id, &model),
         )?;
-        let selected = self.policy.select(model, &context, &routes, &states)?;
-        let route = routes.swap_remove(selected);
+        let selected = self.policy.select(&model, &context, &routes, &states)?;
+        let mut route = routes.swap_remove(selected);
         drop(routing_timer);
-        let provider = self
+        let mut provider = self
             .providers
             .get(&route.provider_kind)
             .ok_or_else(|| ProxyError::new(ErrorKind::Unavailable, "Provider unavailable"))?
@@ -244,22 +249,22 @@ impl Gateway {
                 id: request_id,
                 account_id: principal.account_id,
                 token_id,
-                requested_model: model,
+                requested_model: &model,
                 provider_id: &route.provider_id,
                 upstream_model: &route.upstream_model,
                 started_at: created_at,
                 deadline_at: created_at + self.timeout,
             })
             .await?;
-        let upstream_model = route.upstream_model;
-        let provider_id = route.provider_id;
         let store = self.store.clone();
         let metrics = self.metrics.clone();
+        let providers = self.providers.clone();
+        let policy = self.policy.clone();
         let (sender, receiver) = mpsc::channel(16);
         let (accepted, acceptance) = oneshot::channel();
         let cancellation = CancellationToken::new();
         let task_cancellation = cancellation.clone();
-        metrics.started(&provider_id, token_id);
+        metrics.started(&route.provider_id, token_id);
         self.tasks.spawn(async move {
             let _permit = permit;
             let mut usage = None;
@@ -270,11 +275,31 @@ impl Gateway {
                 let timed_out = tokio::time::sleep_until(deadline);
                 tokio::pin!(cancelled, timed_out);
                 let preparation_timer = metrics.time_stage(Stage::ProviderSetup);
-                let mut stream = tokio::select! {
-                    biased;
-                    _ = &mut cancelled => return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
-                    _ = &mut timed_out => return Err(ProxyError::new(ErrorKind::Timeout, "Request timed out")),
-                    result = call(provider, provider_id.clone(), upstream_model, task_cancellation.clone()) => result?,
+                let mut request = Some(request);
+                let mut stream = loop {
+                    // Clone only while another route could still receive the request.
+                    let attempt = if routes.is_empty() { request.take() } else { request.clone() };
+                    let result = tokio::select! {
+                        biased;
+                        _ = &mut cancelled => return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
+                        _ = &mut timed_out => return Err(ProxyError::new(ErrorKind::Timeout, "Request timed out")),
+                        result = call(provider.clone(), route.provider_id.clone(), route.upstream_model.clone(), attempt.expect("request is kept while routes remain"), task_cancellation.clone()) => result,
+                    };
+                    let error = match result {
+                        Err(error) if matches!(error.kind, ErrorKind::QuotaExceeded) => error,
+                        result => break result?,
+                    };
+                    // Quota is shared by every model of a provider.
+                    routes.retain(|candidate| candidate.provider_id != route.provider_id);
+                    let Ok(next) = policy.select(&model, &context, &routes, &states) else { return Err(error) };
+                    let next = routes.swap_remove(next);
+                    let next_provider = providers.get(&next.provider_kind).ok_or_else(|| ProxyError::new(ErrorKind::Unavailable, "Provider unavailable"))?.clone();
+                    store.reroute_request(request_id, &next.provider_id, &next.upstream_model).await?;
+                    tracing::warn!(%request_id, from = %route.provider_id, to = %next.provider_id, "Provider quota exceeded; rerouting");
+                    metrics.finished(&route.provider_id, token_id, "failed", started.elapsed(), None);
+                    metrics.started(&next.provider_id, token_id);
+                    route = next;
+                    provider = next_provider;
                 };
                 drop(preparation_timer);
                 let _ = accepted.send(());
@@ -372,7 +397,7 @@ impl Gateway {
                 outcome
             };
             metrics.finished(
-                &provider_id,
+                &route.provider_id,
                 token_id,
                 metric_outcome,
                 started.elapsed(),

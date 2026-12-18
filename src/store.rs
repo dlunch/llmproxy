@@ -91,6 +91,18 @@ impl PgStore {
         Ok(())
     }
 
+    pub async fn reroute_request(
+        &self,
+        id: Uuid,
+        provider_id: &str,
+        upstream_model: &str,
+    ) -> Result<(), ProxyError> {
+        sqlx::query("UPDATE requests SET provider_id=$2,upstream_model=$3 WHERE id=$1 AND outcome='running'")
+            .bind(id).bind(provider_id).bind(upstream_model)
+            .execute(&self.pool).await?;
+        Ok(())
+    }
+
     pub async fn finish_request(
         &self,
         id: Uuid,
