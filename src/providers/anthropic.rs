@@ -354,7 +354,7 @@ async fn send(
         StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {}
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             return Err(ProxyError::new(
-                ErrorKind::UpstreamAuth,
+                ErrorKind::CredentialsRejected,
                 "Anthropic rejected the API key",
             ));
         }

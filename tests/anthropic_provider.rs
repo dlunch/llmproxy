@@ -593,7 +593,7 @@ async fn maps_upstream_rejections_and_stream_errors() {
     assert!(matches!(error.kind, ErrorKind::InvalidRequest));
     assert_eq!(error.message, "prompt is too long");
     for (model, kind) in [
-        ("unauthorized", ErrorKind::UpstreamAuth),
+        ("unauthorized", ErrorKind::CredentialsRejected),
         ("rate-limited", ErrorKind::QuotaExceeded),
     ] {
         let Err(error) = infer(provider, request(model)).await else {

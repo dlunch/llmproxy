@@ -46,6 +46,7 @@ impl RoutingPolicy for ConfiguredPolicy {
     ) -> Result<usize, ProxyError> {
         let now = Utc::now();
         let mut model_exists = false;
+        let mut rejected = false;
         let mut selected: Option<(usize, &ProviderState)> = None;
         for (index, route) in routes
             .iter()
@@ -57,12 +58,14 @@ impl RoutingPolicy for ConfiguredPolicy {
                 .iter()
                 .find(|state| state.provider_id == route.provider_id)
             {
-                let exhausted = state.quota.iter().any(|window| {
-                    window.remaining_fraction <= 0.0
-                        && now.signed_duration_since(window.observed_at)
-                            < chrono::Duration::minutes(5)
-                        && window.resets_at.is_none_or(|reset| reset > now)
-                });
+                rejected |= state.credentials_rejected;
+                let exhausted = state.credentials_rejected
+                    || state.quota.iter().any(|window| {
+                        window.remaining_fraction <= 0.0
+                            && now.signed_duration_since(window.observed_at)
+                                < chrono::Duration::minutes(5)
+                            && window.resets_at.is_none_or(|reset| reset > now)
+                    });
                 if !exhausted
                     && selected.is_none_or(|(previous_index, previous)| match context.strategy {
                         RoutingStrategy::LeastUsed => {
@@ -88,7 +91,12 @@ impl RoutingPolicy for ConfiguredPolicy {
             }
         }
         selected.map(|(index, _)| index).ok_or_else(|| {
-            if model_exists {
+            if rejected {
+                ProxyError::new(
+                    ErrorKind::CredentialsRejected,
+                    "Provider credentials were rejected; sign in again",
+                )
+            } else if model_exists {
                 ProxyError::new(ErrorKind::QuotaExceeded, "No provider has available quota")
             } else {
                 ProxyError::new(ErrorKind::ModelNotFound, "Unknown model")
@@ -286,16 +294,21 @@ impl Gateway {
                         result = call(provider.clone(), route.provider_id.clone(), route.upstream_model.clone(), attempt.expect("request is kept while routes remain"), task_cancellation.clone()) => result,
                     };
                     let error = match result {
-                        Err(error) if matches!(error.kind, ErrorKind::QuotaExceeded) => error,
+                        Err(error) if matches!(error.kind, ErrorKind::QuotaExceeded | ErrorKind::CredentialsRejected) => error,
                         result => break result?,
                     };
-                    // Quota is shared by every model of a provider.
+                    if matches!(error.kind, ErrorKind::CredentialsRejected)
+                        && let Some(state) = states.iter().find(|state| state.provider_id == route.provider_id)
+                    {
+                        store.reject_credentials(&route.provider_id, state.login_generation).await?;
+                    }
+                    // Quota and credentials are shared by every model of a provider.
                     routes.retain(|candidate| candidate.provider_id != route.provider_id);
                     let Ok(next) = policy.select(&model, &context, &routes, &states) else { return Err(error) };
                     let next = routes.swap_remove(next);
                     let next_provider = providers.get(&next.provider_kind).ok_or_else(|| ProxyError::new(ErrorKind::Unavailable, "Provider unavailable"))?.clone();
                     store.reroute_request(request_id, &next.provider_id, &next.upstream_model).await?;
-                    tracing::warn!(%request_id, from = %route.provider_id, to = %next.provider_id, "Provider quota exceeded; rerouting");
+                    tracing::warn!(%request_id, from = %route.provider_id, to = %next.provider_id, error_kind = error.kind.as_str(), "Rerouting request");
                     metrics.finished(&route.provider_id, token_id, "failed", started.elapsed(), None);
                     metrics.started(&next.provider_id, token_id);
                     route = next;

@@ -1101,6 +1101,13 @@ async fn anthropic_api_keys_are_write_only_and_kind_specific() {
         ids.push(provider["id"].as_str().unwrap().to_owned());
     }
     let key_path = format!("/management/providers/{}/api-key", ids[0]);
+    sqlx::query(
+        "UPDATE provider_instances SET rejected_login_generation=login_generation WHERE id=$1",
+    )
+    .bind(&ids[0])
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
     for key in [" sk-ant-first\n", "sk-ant-second"] {
         let (status, _, provider) = fixture
             .request(
@@ -1113,7 +1120,7 @@ async fn anthropic_api_keys_are_write_only_and_kind_specific() {
         assert_eq!(status, StatusCode::OK, "{provider}");
         assert_eq!(
             provider,
-            json!({"id":ids[0],"kind":"anthropic","label":"anthropic","enabled":true,"authenticated":true})
+            json!({"id":ids[0],"kind":"anthropic","label":"anthropic","enabled":true,"authenticated":true,"credentials_rejected":false})
         );
         let stored: String = sqlx::query_scalar(
             "SELECT access_token FROM provider_credentials WHERE provider_id=$1",
@@ -1133,6 +1140,7 @@ async fn anthropic_api_keys_are_write_only_and_kind_specific() {
         )
         .await;
     assert_eq!(providers[0]["authenticated"], true);
+    assert_eq!(providers[0]["credentials_rejected"], false);
     assert!(!providers.to_string().contains("sk-ant"));
     for (method, path, cookie, body, status, message) in [
         (

@@ -40,20 +40,32 @@ pub async fn maintain_credentials(
         };
         // Once refresh starts, drain it through persistence even during shutdown.
         stream::iter(configured.iter())
-            .for_each_concurrent(4, |(provider_id, kind)| {
+            .for_each_concurrent(4, |(provider_id, kind, login_generation)| {
                 let provider = providers.get(kind);
                 let stop = &stop;
+                let store = &store;
                 async move {
                     if stop.is_cancelled() {
                         return;
                     }
-                    if let Some(provider) = provider
-                        && let Err(error) = provider.refresh_credentials(provider_id).await
+                    let Some(provider) = provider else { return };
+                    let Err(error) = provider.refresh_credentials(provider_id).await else {
+                        return;
+                    };
+                    tracing::warn!(
+                        provider_id,
+                        error_kind = error.kind.as_str(),
+                        "OAuth credential refresh failed"
+                    );
+                    if matches!(error.kind, ErrorKind::CredentialsRejected)
+                        && let Err(error) = store
+                            .reject_credentials(provider_id, *login_generation)
+                            .await
                     {
                         tracing::warn!(
                             provider_id,
                             error_kind = error.kind.as_str(),
-                            "OAuth credential refresh failed"
+                            "Cannot record rejected credentials"
                         );
                     }
                 }

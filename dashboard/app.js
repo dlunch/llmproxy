@@ -313,8 +313,10 @@ function renderOverview() {
     const total = complete ? values.reduce((sum, value) => sum + value[field], 0) : null;
     document.getElementById(id).textContent = total === null ? "—" : field === "cost_usd" ? usd(total) : numbers.format(total);
   }
-  document.getElementById("summary-providers").textContent = state.providers ? numbers.format(state.providers.filter((provider) => provider.authenticated).length) : "—";
-  document.getElementById("setup-providers").textContent = state.providers?.length ? `Providers connected and enabled: ${state.providers.filter((provider) => provider.authenticated && provider.enabled).length} of ${state.providers.length}.` : "Add a provider and sign in.";
+  document.getElementById("summary-providers").textContent = state.providers ? numbers.format(state.providers.filter((provider) => provider.authenticated && !provider.credentials_rejected).length) : "—";
+  document.getElementById("setup-providers").textContent = state.providers?.length ? `Providers connected and enabled: ${state.providers.filter((provider) => provider.authenticated && !provider.credentials_rejected && provider.enabled).length} of ${state.providers.length}.` : "Add a provider and sign in.";
+  const rejected = (state.providers || []).filter((provider) => provider.credentials_rejected).map((provider) => provider.label);
+  showMessage("credentials-message", rejected.length ? `Saved credentials were rejected. Sign in again or replace the API key for: ${rejected.join(", ")}.` : "", true);
   document.getElementById("setup-routes").textContent = state.routing?.routes.length ? `Saved routes: ${state.routing.routes.length}.` : "Map a model name to a provider.";
   const usageToken = document.getElementById("usage-token");
   const charted = usageToken.value;
@@ -597,12 +599,13 @@ function renderProviders() {
     if (enabled.dataset.saved === undefined || String(enabled.checked) === enabled.dataset.saved) enabled.checked = provider.enabled;
     enabled.dataset.saved = String(provider.enabled);
     const badge = card.querySelector(".provider-state");
-    badge.className = `badge provider-state ${provider.authenticated ? "success" : "warning"}`;
+    const usable = provider.authenticated && !provider.credentials_rejected;
+    badge.className = `badge provider-state ${usable ? "success" : "warning"}`;
     if (provider.kind === "anthropic") {
-      badge.textContent = provider.authenticated ? "API key saved" : "API key required";
+      badge.textContent = provider.credentials_rejected ? "API key rejected" : provider.authenticated ? "API key saved" : "API key required";
       card.querySelector("[data-action=api-key]").textContent = provider.authenticated ? "Replace API key" : "Save API key";
     } else {
-      badge.textContent = provider.authenticated ? "Credentials saved" : "Sign-in required";
+      badge.textContent = provider.credentials_rejected ? "Sign-in expired" : provider.authenticated ? "Credentials saved" : "Sign-in required";
       card.querySelector("[data-action=login]").textContent = provider.authenticated ? "Sign in again" : "Sign in";
     }
     cards.push(card);

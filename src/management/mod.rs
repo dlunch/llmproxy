@@ -340,6 +340,7 @@ async fn save_api_key(
     state.store.save_anthropic_api_key(&id, api_key).await?;
     Ok(Json(ManagedProvider {
         authenticated: true,
+        credentials_rejected: false,
         ..provider
     }))
 }

@@ -173,6 +173,15 @@ impl CodexAuth {
             .map_err(|_| {
                 ProxyError::new(ErrorKind::UpstreamAuth, "Codex credential refresh failed")
             })?;
+        if matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            return Err(ProxyError::new(
+                ErrorKind::CredentialsRejected,
+                "Codex refresh token rejected",
+            ));
+        }
         let tokens: TokenResponse =
             serde_json::from_value(auth_json(response).await?).map_err(|_| {
                 ProxyError::new(ErrorKind::UpstreamAuth, "Invalid Codex token response")
@@ -395,7 +404,7 @@ async fn check_response(
         return Ok(());
     }
     let kind = match response.status() {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorKind::UpstreamAuth,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorKind::CredentialsRejected,
         StatusCode::TOO_MANY_REQUESTS => ErrorKind::QuotaExceeded,
         _ => ErrorKind::Upstream,
     };

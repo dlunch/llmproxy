@@ -83,9 +83,10 @@ impl ProxyError {
             ErrorKind::QuotaExceeded => StatusCode::TOO_MANY_REQUESTS,
             ErrorKind::Unavailable | ErrorKind::Persistence => StatusCode::SERVICE_UNAVAILABLE,
             ErrorKind::Timeout => StatusCode::GATEWAY_TIMEOUT,
-            ErrorKind::Upstream | ErrorKind::UpstreamAuth | ErrorKind::Cancelled => {
-                StatusCode::BAD_GATEWAY
-            }
+            ErrorKind::Upstream
+            | ErrorKind::UpstreamAuth
+            | ErrorKind::CredentialsRejected
+            | ErrorKind::Cancelled => StatusCode::BAD_GATEWAY,
         };
         let body = json!({"error": {"message": self.message, "type": self.kind.as_str(), "code": self.kind.as_str(), "param": null}});
         match identity {

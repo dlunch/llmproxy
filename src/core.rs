@@ -228,6 +228,8 @@ pub enum ErrorKind {
     QuotaExceeded,
     Unavailable,
     UpstreamAuth,
+    /// Upstream refused the stored credentials, so the provider needs a new login.
+    CredentialsRejected,
     Upstream,
     Timeout,
     Cancelled,
@@ -245,6 +247,7 @@ impl ErrorKind {
             Self::QuotaExceeded => "quota_exceeded",
             Self::Unavailable => "unavailable",
             Self::UpstreamAuth => "upstream_auth",
+            Self::CredentialsRejected => "credentials_rejected",
             Self::Upstream => "upstream",
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",

@@ -429,7 +429,7 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
         .refresh_credentials(&provider_id)
         .await
         .unwrap_err();
-    assert!(matches!(error.kind, ErrorKind::UpstreamAuth));
+    assert!(matches!(error.kind, ErrorKind::CredentialsRejected));
     assert!(!error.message.contains("SECRET"));
     let unchanged = store
         .credentials(&provider_id, ProviderKind::Codex)
@@ -628,7 +628,8 @@ async fn codex_streams_and_refreshes_once_with_persisted_quota_and_failure_outco
         assert!(!error.message.contains("SECRET"));
         assert!(matches!(
             (&error.kind, model),
-            (ErrorKind::UpstreamAuth, "unauthorized") | (ErrorKind::QuotaExceeded, "rate-limited")
+            (ErrorKind::CredentialsRejected, "unauthorized")
+                | (ErrorKind::QuotaExceeded, "rate-limited")
         ));
     }
     let cancelled = CancellationToken::new();

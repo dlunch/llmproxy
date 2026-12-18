@@ -1082,7 +1082,10 @@ async fn idle_oauth_refresh_preserves_credentials_and_coordinates_replicas() {
             .refresh_credentials("claude-main")
             .await
             .expect_err("invalid refresh must fail");
-        assert!(matches!(error.kind, ErrorKind::UpstreamAuth));
+        assert!(matches!(
+            (failure, error.kind),
+            (2, ErrorKind::CredentialsRejected) | (3..=5, ErrorKind::UpstreamAuth)
+        ));
         assert!(!error.message.contains("SECRET"));
         let retained = store
             .credentials("claude-main", ProviderKind::Claude)

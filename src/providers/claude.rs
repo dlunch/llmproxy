@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -174,6 +174,15 @@ impl ClaudeAuth {
             .timeout(Duration::from_secs(30))
             .json(&json!({"grant_type":"refresh_token","refresh_token":refresh_token,"client_id":client_id,"scope":scopes}))
             .send().await.map_err(|_| ProxyError::new(ErrorKind::UpstreamAuth, "Claude credential refresh failed"))?;
+        if matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            return Err(ProxyError::new(
+                ErrorKind::CredentialsRejected,
+                "Claude refresh token rejected",
+            ));
+        }
         serde_json::from_value(auth_json(response).await?)
             .map_err(|_| ProxyError::new(ErrorKind::UpstreamAuth, "Invalid Claude token response"))
     }

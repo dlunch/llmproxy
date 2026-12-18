@@ -45,6 +45,8 @@ pub struct QuotaWindow {
 
 pub struct ProviderState {
     pub provider_id: String,
+    pub login_generation: i64,
+    pub credentials_rejected: bool,
     pub accumulated_tokens: u64,
     pub quota: Vec<QuotaWindow>,
 }
@@ -99,6 +101,18 @@ impl PgStore {
     ) -> Result<(), ProxyError> {
         sqlx::query("UPDATE requests SET provider_id=$2,upstream_model=$3 WHERE id=$1 AND outcome='running'")
             .bind(id).bind(provider_id).bind(upstream_model)
+            .execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Ignored when a newer login replaced the rejected credentials.
+    pub async fn reject_credentials(
+        &self,
+        provider_id: &str,
+        login_generation: i64,
+    ) -> Result<(), ProxyError> {
+        sqlx::query("UPDATE provider_instances SET rejected_login_generation=$2 WHERE id=$1 AND login_generation=$2")
+            .bind(provider_id).bind(login_generation)
             .execute(&self.pool).await?;
         Ok(())
     }
@@ -175,7 +189,7 @@ impl PgStore {
         &self,
         account_id: Uuid,
     ) -> Result<Vec<ProviderState>, ProxyError> {
-        let rows = sqlx::query("SELECT p.id,p.input_tokens + p.output_tokens AS accumulated_tokens,q.window_key,q.observed_at,q.remaining_fraction,q.resets_at FROM provider_instances p LEFT JOIN provider_quota q ON q.provider_id=p.id AND q.login_generation=p.login_generation WHERE p.account_id=$1 AND p.enabled AND p.kind IS NOT NULL ORDER BY p.id")
+        let rows = sqlx::query("SELECT p.id,p.login_generation,p.rejected_login_generation IS NOT DISTINCT FROM p.login_generation AS credentials_rejected,p.input_tokens + p.output_tokens AS accumulated_tokens,q.window_key,q.observed_at,q.remaining_fraction,q.resets_at FROM provider_instances p LEFT JOIN provider_quota q ON q.provider_id=p.id AND q.login_generation=p.login_generation WHERE p.account_id=$1 AND p.enabled AND p.kind IS NOT NULL ORDER BY p.id")
             .bind(account_id).fetch_all(&self.pool).await?;
         let mut states = Vec::<ProviderState>::new();
         for row in rows {
@@ -186,6 +200,8 @@ impl PgStore {
             {
                 states.push(ProviderState {
                     provider_id: provider.to_owned(),
+                    login_generation: row.try_get("login_generation")?,
+                    credentials_rejected: row.try_get("credentials_rejected")?,
                     accumulated_tokens: row.try_get::<i64, _>("accumulated_tokens")? as u64,
                     quota: Vec::new(),
                 });
@@ -206,8 +222,8 @@ impl PgStore {
         Ok(states)
     }
 
-    pub async fn enabled_providers(&self) -> Result<Vec<(String, ProviderKind)>, ProxyError> {
-        Ok(sqlx::query_as("SELECT p.id,p.kind FROM provider_instances p JOIN accounts a ON a.id=p.account_id WHERE p.enabled AND a.enabled AND p.kind IS NOT NULL ORDER BY p.id")
+    pub async fn enabled_providers(&self) -> Result<Vec<(String, ProviderKind, i64)>, ProxyError> {
+        Ok(sqlx::query_as("SELECT p.id,p.kind,p.login_generation FROM provider_instances p JOIN accounts a ON a.id=p.account_id WHERE p.enabled AND a.enabled AND p.kind IS NOT NULL ORDER BY p.id")
             .fetch_all(&self.pool).await?)
     }
 

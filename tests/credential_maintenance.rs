@@ -38,7 +38,7 @@ impl Provider for MaintenanceProvider {
         }
         if id == "failing" {
             Err(ProxyError::new(
-                ErrorKind::UpstreamAuth,
+                ErrorKind::CredentialsRejected,
                 "fixture rejection",
             ))
         } else {
@@ -132,6 +132,13 @@ async fn maintenance_observes_registration_isolates_failures_and_drains_on_shutd
     tokio::time::advance(Duration::from_secs(180)).await;
     tokio::time::resume();
     assert_eq!(provider.calls.lock().unwrap()["healthy"], 2);
+    let rejected: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM provider_instances WHERE rejected_login_generation=login_generation",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rejected, ["failing"]);
     stop.cancel();
     tokio::task::yield_now().await;
     assert!(!worker.is_finished());

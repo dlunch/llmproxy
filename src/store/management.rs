@@ -39,6 +39,7 @@ pub struct ManagedProvider {
     pub label: String,
     pub enabled: bool,
     pub authenticated: bool,
+    pub credentials_rejected: bool,
 }
 
 #[derive(Deserialize)]
@@ -286,7 +287,7 @@ impl PgStore {
         &self,
         account_id: Uuid,
     ) -> Result<Vec<ManagedProvider>, ProxyError> {
-        Ok(sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) AS authenticated FROM provider_instances p WHERE p.account_id=$1 AND p.kind IS NOT NULL ORDER BY p.label,p.id")
+        Ok(sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) AS authenticated,p.rejected_login_generation IS NOT DISTINCT FROM p.login_generation AS credentials_rejected FROM provider_instances p WHERE p.account_id=$1 AND p.kind IS NOT NULL ORDER BY p.label,p.id")
             .bind(account_id).fetch_all(&self.pool).await?)
     }
 
@@ -295,7 +296,7 @@ impl PgStore {
         account_id: Uuid,
         id: &str,
     ) -> Result<ManagedProvider, ProxyError> {
-        sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) AS authenticated FROM provider_instances p WHERE p.id=$1 AND p.account_id=$2 AND p.kind IS NOT NULL")
+        sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) AS authenticated,p.rejected_login_generation IS NOT DISTINCT FROM p.login_generation AS credentials_rejected FROM provider_instances p WHERE p.id=$1 AND p.account_id=$2 AND p.kind IS NOT NULL")
             .bind(id).bind(account_id).fetch_optional(&self.pool).await?
             .ok_or_else(|| ProxyError::new(ErrorKind::NotFound, "Provider not found"))
     }
@@ -307,7 +308,7 @@ impl PgStore {
         label: &str,
         enabled: bool,
     ) -> Result<ManagedProvider, ProxyError> {
-        Ok(sqlx::query_as("INSERT INTO provider_instances(id,account_id,kind,label,enabled) VALUES ($1,$2,$3,$4,$5) RETURNING id,kind,label,enabled,false AS authenticated")
+        Ok(sqlx::query_as("INSERT INTO provider_instances(id,account_id,kind,label,enabled) VALUES ($1,$2,$3,$4,$5) RETURNING id,kind,label,enabled,false AS authenticated,false AS credentials_rejected")
             .bind(Uuid::new_v4().to_string()).bind(account_id).bind(kind).bind(label).bind(enabled)
             .fetch_one(&self.pool).await?)
     }
@@ -328,7 +329,8 @@ impl PgStore {
     }
 
     pub async fn save_anthropic_api_key(&self, id: &str, api_key: &str) -> Result<(), ProxyError> {
-        sqlx::query("INSERT INTO provider_credentials(provider_id,access_token) VALUES ($1,$2) ON CONFLICT(provider_id) DO UPDATE SET access_token=EXCLUDED.access_token,updated_at=now()")
+        // A new key is a new login, which clears any rejection of the previous key.
+        sqlx::query("WITH login AS (UPDATE provider_instances SET login_generation=login_generation+1 WHERE id=$1) INSERT INTO provider_credentials(provider_id,access_token) VALUES ($1,$2) ON CONFLICT(provider_id) DO UPDATE SET access_token=EXCLUDED.access_token,updated_at=now()")
             .bind(id).bind(api_key).execute(&self.pool).await?;
         Ok(())
     }
