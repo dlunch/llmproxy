@@ -80,7 +80,7 @@
           </article>
           <div class="overview-grid">
             <article class="panel"><div class="panel-heading"><h2>Get started</h2><span class="badge neutral">Account setup</span></div><div class="setup-list">
-              <button type="button" class="setup-item" data-view="providers"><span class="step">1</span><span><strong>Connect a provider</strong><small id="setup-providers">Add a provider and sign in.</small></span><span aria-hidden="true">↗</span></button>
+              <button type="button" class="setup-item" data-view="providers"><span class="step">1</span><span><strong>Connect a provider</strong><small id="setup-providers">Add a provider, then sign in or save its API key.</small></span><span aria-hidden="true">↗</span></button>
               <button type="button" class="setup-item" data-view="routing"><span class="step">2</span><span><strong>Set up model routing</strong><small id="setup-routes">Map a model name to a provider.</small></span><span aria-hidden="true">↗</span></button>
               <button type="button" class="setup-item" data-view="tokens"><span class="step">3</span><span><strong>Create an API token</strong><small id="setup-tokens">Create a token for your app.</small></span><span aria-hidden="true">↗</span></button>
             </div></article>
@@ -97,7 +97,7 @@
 
         <section id="view-providers" class="view" aria-labelledby="providers-title" hidden>
           <div class="page-heading"><div><p class="eyebrow">PROVIDERS</p><h1 id="providers-title">Providers</h1><p class="muted">Connect subscription accounts or API keys and manage your model providers.</p></div></div>
-          <article class="panel"><form id="provider-form" class="inline-form"><div><label for="provider-kind">Type</label><select id="provider-kind" name="kind"><option value="codex">Codex</option><option value="claude">Claude</option><option value="anthropic">Anthropic API key</option></select></div><div class="grow"><label for="provider-label">Provider name</label><input id="provider-label" name="label" maxlength="256" required placeholder="e.g. Personal Claude account"></div><button type="submit" class="primary">Add provider</button></form><p id="provider-message" class="form-message" role="status" hidden></p></article>
+          <article class="panel"><form id="provider-form" class="inline-form"><div><label for="provider-kind">Type</label><select id="provider-kind" name="kind"><option value="codex">Codex</option><option value="claude">Claude</option><option value="anthropic">Anthropic API key</option><option value="openai">OpenAI API key</option></select></div><div class="grow"><label for="provider-label">Provider name</label><input id="provider-label" name="label" maxlength="256" required placeholder="e.g. Personal Claude account"></div><button type="submit" class="primary">Add provider</button></form><p id="provider-message" class="form-message" role="status" hidden></p></article>
           <p class="section-note">“Credentials saved” and “API key saved” mean the details are stored. They do not confirm an active subscription, a valid key, or available quota.</p>
           <div id="provider-list" class="provider-grid"></div>
         </section>

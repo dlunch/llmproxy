@@ -71,7 +71,7 @@ const { chromium } = require("playwright");
 
     await page.locator('nav [data-view="providers"]').click();
     const providers = [];
-    for (const [kind, label] of [["codex", "Personal Codex"], ["claude", "Personal Claude"], ["anthropic", "Team Anthropic"]]) {
+    for (const [kind, label] of [["codex", "Personal Codex"], ["claude", "Personal Claude"], ["anthropic", "Team Anthropic"], ["openai", "Team OpenAI"]]) {
       await page.locator("#provider-kind").selectOption(kind);
       await page.locator("#provider-label").fill(label);
       const response = page.waitForResponse((response) => response.url() === `${apiUrl}/management/providers` && response.request().method() === "POST");
@@ -127,20 +127,22 @@ const { chromium } = require("playwright");
     assert.equal(await page.locator("#oauth-code").inputValue(), "");
     await page.unroute(`${apiUrl}/management/providers/*/logins**`);
 
-    const anthropic = page.locator(`.provider-card[data-provider-id="${providers[2].id}"]`);
-    assert.equal(await anthropic.locator('[data-action="login"]').count(), 0);
-    await anthropic.locator(".provider-state").getByText("API key required", { exact: true }).waitFor();
-    const apiKey = anthropic.locator('[name="api_key"]');
-    assert.equal(await apiKey.getAttribute("type"), "password");
-    await apiKey.fill("sk-ant-browser-test");
-    const keySaved = page.waitForResponse((response) => response.url().endsWith(`/providers/${providers[2].id}/api-key`) && response.request().method() === "PUT");
-    await anthropic.locator('[data-action="api-key"]').click();
-    assert.equal((await (await keySaved).json()).authenticated, true);
-    await anthropic.getByText("API key saved. It cannot be viewed again.").waitFor();
-    await anthropic.locator(".provider-state").getByText("API key saved", { exact: true }).waitFor();
-    assert.equal(await anthropic.locator('[data-action="api-key"]').textContent(), "Replace API key");
-    assert.equal(await apiKey.inputValue(), "");
-    assert.ok(!(await page.content()).includes("sk-ant-browser-test"));
+    for (const provider of providers.slice(2)) {
+      const card = page.locator(`.provider-card[data-provider-id="${provider.id}"]`);
+      assert.equal(await card.locator('[data-action="login"]').count(), 0);
+      await card.locator(".provider-state").getByText("API key required", { exact: true }).waitFor();
+      const apiKey = card.locator('[name="api_key"]');
+      assert.equal(await apiKey.getAttribute("type"), "password");
+      await apiKey.fill("sk-browser-test");
+      const keySaved = page.waitForResponse((response) => response.url().endsWith(`/providers/${provider.id}/api-key`) && response.request().method() === "PUT");
+      await card.locator('[data-action="api-key"]').click();
+      assert.equal((await (await keySaved).json()).authenticated, true);
+      await card.getByText("API key saved. It cannot be viewed again.").waitFor();
+      await card.locator(".provider-state").getByText("API key saved", { exact: true }).waitFor();
+      assert.equal(await card.locator('[data-action="api-key"]').textContent(), "Replace API key");
+      assert.equal(await apiKey.inputValue(), "");
+      assert.ok(!(await page.content()).includes("sk-browser-test"));
+    }
 
     await page.locator('nav [data-view="routing"]').click();
     await page.locator("#routing-strategy").selectOption("priority");

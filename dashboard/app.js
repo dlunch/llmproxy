@@ -10,6 +10,7 @@ const compact = new Intl.NumberFormat("en-US", { notation: "compact" });
 const days = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
 const hours = new Intl.DateTimeFormat("en-US", { hour: "numeric" });
 const dayHours = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric" });
+const apiKeyKinds = new Set(["anthropic", "openai"]);
 const viewNames = { overview: "Overview", tokens: "API tokens", providers: "Providers", routing: "Model routing", account: "Account" };
 const state = {
   apiUrl: "", epoch: 0, controller: new AbortController(), account: null,
@@ -59,8 +60,8 @@ function explain(error) {
     "Duplicate model/provider mapping": "A route already exists for this model name and provider.",
     "A provider login is already processing": "Sign-in is already in progress for this provider. Please try again shortly.",
     "API key must contain 1 to 1024 printable ASCII characters": "Enter the API key exactly as issued, without spaces.",
-    "Only Anthropic API providers accept an API key": "This provider signs in with a subscription account instead of an API key.",
-    "Anthropic API providers use an API key instead of a login": "This provider uses an API key. Save the key on its card.",
+    "This provider does not accept an API key": "This provider signs in with a subscription account instead of an API key.",
+    "This provider uses an API key instead of a login": "This provider uses an API key. Save the key on its card.",
   };
   return messages[error.message] || error.message || "The request could not be completed. Please try again.";
 }
@@ -314,7 +315,7 @@ function renderOverview() {
     document.getElementById(id).textContent = total === null ? "—" : field === "cost_usd" ? usd(total) : numbers.format(total);
   }
   document.getElementById("summary-providers").textContent = state.providers ? numbers.format(state.providers.filter((provider) => provider.authenticated && !provider.credentials_rejected).length) : "—";
-  document.getElementById("setup-providers").textContent = state.providers?.length ? `Providers connected and enabled: ${state.providers.filter((provider) => provider.authenticated && !provider.credentials_rejected && provider.enabled).length} of ${state.providers.length}.` : "Add a provider and sign in.";
+  document.getElementById("setup-providers").textContent = state.providers?.length ? `Providers connected and enabled: ${state.providers.filter((provider) => provider.authenticated && !provider.credentials_rejected && provider.enabled).length} of ${state.providers.length}.` : "Add a provider, then sign in or save its API key.";
   const rejected = (state.providers || []).filter((provider) => provider.credentials_rejected).map((provider) => provider.label);
   showMessage("credentials-message", rejected.length ? `Saved credentials were rejected. Sign in again or replace the API key for: ${rejected.join(", ")}.` : "", true);
   document.getElementById("setup-routes").textContent = state.routing?.routes.length ? `Saved routes: ${state.routing.routes.length}.` : "Map a model name to a provider.";
@@ -540,7 +541,7 @@ function renderProviders() {
       card.dataset.providerId = provider.id;
       const heading = element("div", "panel-heading");
       const kind = element("div", "provider-kind");
-      const [icon, title] = { codex: ["O", "Codex"], claude: ["C", "Claude"], anthropic: ["A", "Anthropic API"] }[provider.kind];
+      const [icon, title] = { codex: ["O", "Codex"], claude: ["C", "Claude"], anthropic: ["A", "Anthropic API"], openai: ["O", "OpenAI API"] }[provider.kind];
       kind.append(element("span", "provider-icon", icon), element("h2", "", title));
       heading.append(kind);
       card.append(heading, element("span", "badge provider-state"));
@@ -558,7 +559,7 @@ function renderProviders() {
       enabled.name = "enabled";
       enabledLabel.append(enabled, document.createTextNode("Use for model requests"));
       const actions = element("div", "provider-actions");
-      if (provider.kind !== "anthropic") {
+      if (!apiKeyKinds.has(provider.kind)) {
         const login = element("button", "secondary", "Sign in");
         login.type = "button";
         login.dataset.action = "login";
@@ -590,7 +591,7 @@ function renderProviders() {
         });
       });
       card.append(form);
-      if (provider.kind === "anthropic") card.append(apiKeyForm(provider.id));
+      if (apiKeyKinds.has(provider.kind)) card.append(apiKeyForm(provider.id));
     }
     const input = card.querySelector("input[name=label]");
     const enabled = card.querySelector("input[name=enabled]");
@@ -601,7 +602,7 @@ function renderProviders() {
     const badge = card.querySelector(".provider-state");
     const usable = provider.authenticated && !provider.credentials_rejected;
     badge.className = `badge provider-state ${usable ? "success" : "warning"}`;
-    if (provider.kind === "anthropic") {
+    if (apiKeyKinds.has(provider.kind)) {
       badge.textContent = provider.credentials_rejected ? "API key rejected" : provider.authenticated ? "API key saved" : "API key required";
       card.querySelector("[data-action=api-key]").textContent = provider.authenticated ? "Replace API key" : "Save API key";
     } else {
@@ -901,7 +902,7 @@ document.getElementById("provider-form").addEventListener("submit", (event) => {
     renderProviders();
     updateRouteProviders();
     renderOverview();
-    showMessage("provider-message", provider.kind === "anthropic" ? "Provider added. Save its API key to connect it." : "Provider added. Sign in to connect your subscription account.");
+    showMessage("provider-message", apiKeyKinds.has(provider.kind) ? "Provider added. Save its API key to connect it." : "Provider added. Sign in to connect your subscription account.");
   });
 });
 

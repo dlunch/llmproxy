@@ -1,12 +1,12 @@
 # llmproxy
 
-A Rust subscription-backed LLM proxy with separate API, gateway, and provider modules.
+A Rust LLM proxy for subscriptions and API keys with separate API, gateway, and provider modules.
 
 - `POST /v1/chat/completions` and `POST /v1/responses` with ordered text and image input, streaming or collected.
-- `POST /v1/images/generations` and `POST /v1/images/edits` through Codex, returning one base64 image.
+- `POST /v1/images/generations` and `POST /v1/images/edits` through Codex or the OpenAI API, returning one base64 image.
 - Codex OAuth and HTTP inference directly, without invoking Codex CLI.
 - Claude through the official [Claude Code](https://code.claude.com/docs/en/overview) executable using `claude -p`.
-- The Anthropic Messages API directly over HTTP with a stored API key.
+- The OpenAI Responses API and Anthropic Messages API directly over HTTP with stored API keys.
 - Client-defined function calls/results and native web search where the provider supports them.
 - Accounts support multiple API tokens. PostgreSQL records request metadata and token usage per account.
 - Email/password management login, signup codes, provider login, routing configuration, and per-token metrics.
@@ -108,7 +108,7 @@ Authenticated endpoints are scoped to the signed-in account. Prefix each path be
 | `GET /usage?granularity={day,hour}&time_zone={IANA zone}[&token_id={id}][&provider_id={id}][&upstream_model={name}]` | Usage per local day for the last 30 days or per local hour for the last 48 hours, for the account, optionally narrowed to one of its tokens, a provider, or an upstream model |
 | `GET /providers`, `POST /providers` | List providers; register `{"kind":"codex","label":"Main"}` |
 | `GET /providers/{id}`, `PATCH /providers/{id}` | Read provider; update `label` or `enabled` |
-| `PUT /providers/{id}/api-key` | Store or replace an `anthropic` provider's key with `{"api_key":"..."}` |
+| `PUT /providers/{id}/api-key` | Store or replace an `anthropic` or `openai` provider's key with `{"api_key":"..."}` |
 | `GET /routing`, `PUT /routing` | Read or atomically replace routing strategy and all model routes |
 
 API-token creation returns the plaintext `token` once. Store it securely; subsequent reads return only metadata. Multiple tokens can belong to one account, and revocation preserves request history and metrics. Token metrics sum reported input, cached input, and output tokens and known `cost_usd`, expose `missing_usage_requests`, and include cancelled or failed requests with usage. The usage series buckets requests by start time in the given time zone, ends at the current bucket, and includes empty buckets; each bucket carries `start`, `request_count`, and the same token and cost sums as token metrics. `mean_execution_latency_ms` averages the persisted request interval; it excludes client authentication and routing, unlike the end-to-end Prometheus request histogram.
@@ -117,9 +117,9 @@ For inference, send `Authorization: Bearer <token>` with every request. Missing,
 
 ## Provider setup
 
-Register a provider through `POST /management/providers` with `kind` set to `codex`, `claude`, or `anthropic`, a `label`, and optional `enabled` (default `true`). Keep the returned `id` for login and routing. An account can own multiple instances of each kind. Provider metadata never includes credentials or API keys; `authenticated` reports whether credentials have been saved, not whether the upstream subscription or key remains valid.
+Register a provider through `POST /management/providers` with `kind` set to `codex`, `claude`, `anthropic`, or `openai`, a `label`, and optional `enabled` (default `true`). Keep the returned `id` for login and routing. An account can own multiple instances of each kind. Provider metadata never includes credentials or API keys; `authenticated` reports whether credentials have been saved, not whether the upstream subscription or key remains valid.
 
-An `anthropic` provider has no login. Save its key with `PUT /management/providers/{id}/api-key`; the key must be 1 to 1024 printable ASCII characters after trimming surrounding whitespace. Saving again replaces it. The key is stored in PostgreSQL, never returned, and not checked upstream until inference uses it.
+For `anthropic` and `openai`, save the key with `PUT /management/providers/{id}/api-key`. After trimming surrounding whitespace, the key must contain 1 to 1024 printable ASCII characters with no spaces. Saving again replaces it. The key is stored in PostgreSQL, never returned, and not checked upstream until inference uses it.
 
 For `codex` and `claude`, start login with `POST /management/providers/{id}/logins`. The response includes the login `id`, `authorization_url`, expiry, and Codex's `user_code`. Open the URL and complete the provider's authorization steps. Submit completion to `POST /management/providers/{id}/logins/{login_id}/complete`:
 
@@ -135,27 +135,32 @@ Set model aliases with `PUT /management/routing`. This replaces the entire accou
   "strategy": "least_used",
   "routes": [
     {"model": "codex", "provider_id": "<Codex provider id>", "upstream_model": "gpt-5.4", "priority": 0},
+    {"model": "openai", "provider_id": "<OpenAI provider id>", "upstream_model": "gpt-5.4", "priority": 0},
     {"model": "claude", "provider_id": "<Claude provider id>", "upstream_model": "claude-sonnet-4-6", "priority": 0},
     {"model": "claude", "provider_id": "<Anthropic provider id>", "upstream_model": "claude-sonnet-4-6", "priority": 1}
   ]
 }
 ```
 
-`model` is the client-facing alias; `upstream_model` is the provider model name. Multiple providers can serve the same alias. These example names are not an entitlement check. Only enabled providers owned by the requesting account participate in routing. Complete provider login before sending inference. Provider and route changes apply without restarting the service.
+`model` is the client-facing alias; `upstream_model` is the provider model name. Multiple providers can serve the same alias. These example names are not an entitlement check. Only enabled providers owned by the requesting account participate in routing. Sign in or save an API key before sending inference. Provider and route changes apply without restarting the service.
 
 ### Automatic OAuth refresh
 
-While the service is running, enabled providers belonging to enabled accounts are checked at startup and every minute, even without inference traffic. At most four maintenance refreshes run at once; shutdown drains started work without starting queued refreshes. Access tokens are refreshed within five minutes of expiry, or after 24 hours without a successful token update. Credentials without an access-token expiry are refreshed hourly. These checks call only OAuth endpoints and do not generate billable model requests.
+While the service is running, enabled OAuth providers belonging to enabled accounts are checked at startup and every minute, even without inference traffic. At most four maintenance refreshes run at once; shutdown drains started work without starting queued refreshes. Access tokens are refreshed within five minutes of expiry, or after 24 hours without a successful token update. Credentials without an access-token expiry are refreshed hourly. These checks call only OAuth endpoints and do not generate billable model requests.
 
 Fresh credentials are read without an exclusive lock. PostgreSQL row locks coordinate refresh across requests and replicas; credentials are reread under the lock before exchanging a token. Shutdown waits for in-flight refreshes to be saved. Failed attempts are retried on the next check. Revoked refresh tokens and absolute login expiry still require a new login, and credentials cannot be maintained while the service is stopped.
 
 ### Codex
 
-Device login uses the same authentication entrypoint and client ID as the Codex CLI, without a CLI subprocess. The authentication implementation follows the [official Codex source](https://github.com/openai/codex/tree/091008729d5572712ac08964a9602eb71cf31428/codex-rs/login/src); device login must be enabled for the upstream account. The proxy uses `https://chatgpt.com/backend-api/codex/responses`, with subscription bearer and account headers. It does not switch to API-key billing or retry submitted inference automatically.
+Device login uses the same authentication entrypoint and client ID as the Codex CLI, without a CLI subprocess. The authentication implementation follows the [official Codex source](https://github.com/openai/codex/tree/091008729d5572712ac08964a9602eb71cf31428/codex-rs/login/src); device login must be enabled for the upstream account. The proxy uses `https://chatgpt.com/backend-api/codex/responses`, with subscription bearer and account headers. To allow failover to a billed OpenAI API provider, explicitly route the same alias to that provider.
 
-Image generation uses `https://chatgpt.com/backend-api/codex/images/generations` with the same credentials. Route an alias to a Codex provider with an image `upstream_model` such as `gpt-image-2`, then send `{"model":"<alias>","prompt":"..."}` to `POST /v1/images/generations`. Optional `size`, `quality`, and `background` strings are forwarded unchanged. The response is `{"created":...,"data":[{"b64_json":"..."}]}` plus `usage` when the upstream reports it. Only Codex supports image generation and edits.
+Image generation uses `https://chatgpt.com/backend-api/codex/images/generations` with the same credentials. Route an alias to a Codex provider with an image `upstream_model` such as `gpt-image-2`, then send `{"model":"<alias>","prompt":"..."}` to `POST /v1/images/generations`. Optional `size`, `quality`, and `background` strings are forwarded unchanged. The response is `{"created":...,"data":[{"b64_json":"..."}]}` plus `usage` when the upstream reports it.
 
 `POST /v1/images/edits` takes the same JSON fields plus a required `images` array of `{"image_url":"..."}` references, typically base64 data URLs, and uses `https://chatgpt.com/backend-api/codex/images/edits`.
+
+### OpenAI API
+
+The proxy sends Chat Completions and Responses requests to `https://api.openai.com/v1/responses` with the saved key as a bearer token. It requests a stream with `store: false` and supports web search and hosted Code Interpreter (`{"type":"code_interpreter","container":{"type":"auto"}}`) on models that offer them. For image generation and edits, use the JSON formats above with an OpenAI provider and a GPT Image model. The proxy calls `/v1/images/generations` or `/v1/images/edits` on the same API host.
 
 ### Claude
 
@@ -171,7 +176,7 @@ Conversation history is resumed from a private temporary JSONL transcript, prese
 
 ### Anthropic API
 
-The proxy streams `https://api.anthropic.com/v1/messages` with the provider's key in `x-api-key` and `anthropic-version: 2026-10-21`, without a subprocess. Requests omit thinking and beta options, and cache only when the client asks (see [Prompt caching](#prompt-caching)). `max_tokens` defaults to 64,000 when the client sets no output limit. Native search uses the `web_search_20250305` server tool; when the server-side search loop pauses a turn, the proxy resends the request with the paused assistant content and continues the same client stream, summing usage across those requests. Upstream 400 and 413 messages are returned to the client as `invalid_request`; 401/403 map to `upstream_auth` and 429 to `quota_exceeded`. Submitted inference is not retried, and no quota windows are recorded.
+The proxy streams `https://api.anthropic.com/v1/messages` with the provider's key in `x-api-key` and `anthropic-version: 2026-10-21`, without a subprocess. Requests omit thinking and beta options, and cache only when the client asks (see [Prompt caching](#prompt-caching)). `max_tokens` defaults to 64,000 when the client sets no output limit. Native search uses the `web_search_20250305` server tool; when the server-side search loop pauses a turn, the proxy resends the request with the paused assistant content and continues the same client stream, summing usage across those requests.
 
 ## Requests
 
@@ -198,7 +203,7 @@ For client functions, use standard Chat Completions function tools and `assistan
 
 Inference ignores unknown fields, unsupported options, and unrecognized tool types. Malformed requests, undefined function choices, and conversations that cannot be represented return HTTP 400. The proxy serves one result regardless of `n`, ignores `store`, and prefers `max_completion_tokens` over `max_tokens`. Unknown tool choices and `required` without tools fall back to `auto`.
 
-Codex and the Anthropic API support forced function selection and strict schemas. Claude Code treats forced choices as automatic and ignores `strict`. Only the Anthropic API forwards output limits and stop sequences. All three ignore `temperature` and `top_p`. Streaming failures never become successful terminal events; length-limited Responses use `response.incomplete`.
+Codex, the OpenAI API, and the Anthropic API support forced function selection and strict schemas. Claude Code treats forced choices as automatic and ignores `strict`. The OpenAI and Anthropic APIs forward output limits. Only the Anthropic API forwards stop sequences. Only the OpenAI API forwards `temperature` and `top_p`, which some models may reject. Streaming failures never become successful terminal events; length-limited Responses use `response.incomplete`.
 
 Opaque reasoning items are not retained across requests. Function-call transport is covered by local fixtures, but equivalent reasoning context and live continuation across all Codex models have not been established.
 
@@ -208,13 +213,15 @@ The proxy enables prompt caching only through these client fields:
 
 - Top-level `cache_control` (for example `{"type":"ephemeral"}`) on either protocol. The Anthropic API receives it verbatim as its top-level `cache_control` (automatic caching).
 - `cache_control` on an individual content part, as in OpenRouter and LiteLLM, for example `{"type":"text","text":"...","cache_control":{"type":"ephemeral"}}`; in Responses, the same field on `input_text`, `input_image`, or `output_text` parts. The Anthropic API receives it on the corresponding content block. A marker on any part of a `tool` message or `function_call_output` is placed on the enclosing `tool_result` block. When any system or developer part carries a marker, `system` is sent as one text block per part instead of a single string joined with blank lines.
-- `prompt_cache_key` on either protocol. Codex receives it verbatim.
+- `prompt_cache_key` on either protocol. Codex and the OpenAI API receive it verbatim.
 
-Each provider ignores the fields it has no equivalent for: Codex ignores `cache_control`, the Anthropic API ignores `prompt_cache_key`, and Claude Code ignores both because the CLI places its own cache breakpoints. The proxy forwards `cache_control` values without validating them; the Anthropic API reports invalid values as `invalid_request`.
+Each provider ignores the fields it has no equivalent for: Codex and the OpenAI API ignore `cache_control`, the Anthropic API ignores `prompt_cache_key`, and Claude Code ignores both because the CLI places its own cache breakpoints. The proxy forwards `cache_control` values without validating them; the Anthropic API reports invalid values as `invalid_request`.
 
 ## Routing and extension points
 
 `core::Provider` normalizes provider events. `gateway::RoutingPolicy` receives the full normalized request, account token totals, provider usage/quota state, and explicit routes. Register your own trait implementation in the composition layer. API adapters consume the same gateway; they do not contain provider-specific selection logic.
+
+For API-key providers, HTTP 400 and 413 return the upstream explanation as `invalid_request`. HTTP 401 and 403 mark the current credentials as rejected, and 429 maps to `quota_exceeded`. The gateway can try another route for rejected credentials or quota exhaustion before streaming begins. Replacing the key clears the rejection. API-key providers do not record subscription quota windows.
 
 The configured policy matches model aliases exactly and excludes exhausted fresh quota windows. The default `least_used` strategy chooses the provider with the lowest accumulated usage; `priority` chooses the lowest route priority number. Ties are resolved by provider ID. Account usage is available to custom policies. No model substitution occurs unless explicitly configured under an alias. Unknown or stale quota stays unknown; five-minute-old snapshots and expired windows do not block selection. Codex reports window snapshots through headers/events. Claude's returned five-hour and seven-day window observations are collected when available; missing windows remain unknown. Exhausted Claude base windows exclude the provider while fresh even if Claude permits extra paid usage. Quota belongs to the current provider login, so relogin does not reuse an old account's observations. Routing is advisory, not a reservation or strict spending limit.
 
@@ -255,7 +262,7 @@ Prometheus exposes inference outcome counters, active requests, latency, provide
 
 `llmproxy_stage_duration_seconds` measures `authentication`, `routing`, `credential_read`, `credential_lock`, `credential_refresh`, `provider_setup`, and `first_text`; background work uses separate `maintenance_credential_lock` and `maintenance_credential_refresh` stages. Stage labels are fixed and buckets include millisecond-scale durations.
 
-The request-duration histogram starts at inference handler entry and ends after durable terminal accounting, including authentication and routing. Framework body extraction before handler entry and final client network drain are outside that interval. `first_text` ends at the first nonempty text delta received by the gateway; metadata, empty deltas, and tool-only responses do not count. Provider setup ends when `infer` returns its stream. Stage durations can overlap and should not be summed. Failed authentication contributes an authentication timing but is rejected before provider accounting.
+The request-duration histogram starts at inference handler entry and ends after durable terminal accounting, including authentication and routing. Framework body extraction before handler entry and final client network drain are outside that interval. `first_text` ends at the first nonempty text delta received by the gateway; metadata, empty deltas, and tool-only responses do not count. Provider setup ends when `infer` or `generate_image` returns its stream. For OpenAI and Codex images, this includes waiting for upstream response headers. Stage durations can overlap and should not be summed. Failed authentication contributes an authentication timing but is rejected before provider accounting.
 
 ## Verification
 

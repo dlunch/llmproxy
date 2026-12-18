@@ -44,13 +44,13 @@ Override `config` using `--set-file config=your-config.toml` or a values file. K
 
 Both Deployments use rolling updates and separate pod selectors. Required node affinity limits scheduling to `amd64` and `arm64`, matching the published images; 32-bit ARM nodes cannot run them. PostgreSQL stores account login generations, provider logins, credentials, and routes; row locks serialize credential updates across API replicas. No sticky sessions or persistent application volume are required. API configuration and `dashboard.origin` changes roll the API Deployment. `dashboard.apiUrl` changes roll only the dashboard, whose public JSON configuration is mounted at `/usr/share/nginx/html/config.json`. Both images run as UID/GID 1000 with writable temporary storage at `/tmp`; the dashboard root filesystem is read-only.
 
-The image includes the official Claude executable at `/usr/local/bin/claude` for amd64 and arm64, selected by `claude_executable`. Register Codex, Claude, or Anthropic API provider instances, complete their login or save their API key, and set model routes through the management API. These changes apply without a rollout. Subscription credentials remain in PostgreSQL; request files use temporary storage.
+The image includes the official Claude executable at `/usr/local/bin/claude` for amd64 and arm64, selected by `claude_executable`. Register Codex, Claude, OpenAI API, or Anthropic API provider instances, complete their login or save their API key, and set model routes through the management API. These changes apply without a rollout. PostgreSQL stores subscription credentials and API keys. Request files use temporary storage.
 
 Use your existing external routing/TLS setup to publish the two Services; this chart does not install an Ingress controller or manage certificates:
 
 | Public origin | Service for release `llmproxy` | Traffic |
 | --- | --- | --- |
-| `dashboard.apiUrl` | `llmproxy:8080` | `/management`, `/v1/chat/completions`, `/v1/responses`, including streams |
+| `dashboard.apiUrl` | `llmproxy:8080` | `/management`, `/v1/chat/completions`, `/v1/responses`, `/v1/images/generations`, `/v1/images/edits`, including streams |
 | `dashboard.origin` | `llmproxy-dashboard:8080` | HTML, CSS, JavaScript, and public `config.json` |
 
 The browser calls the API origin directly. Dashboard Nginx serves static files only. Its configuration response is not cached, and other assets revalidate. The chart uses `cookie_secure = true`; publish both domains over HTTPS and under the same site, such as sibling subdomains, for SameSite=Strict management cookies. The API allows credentialed management CORS only for the configured dashboard origin. Mutations require `X-LLMProxy-Management: 1`. `/health` and `/metrics` share the API listener. Every inference request requires a bearer token.
