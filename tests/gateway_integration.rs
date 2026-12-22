@@ -363,7 +363,25 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
             .await
             .unwrap();
     assert_eq!(row, (b.clone(), "succeeded".into()));
-    // Provider "a" is now least used, so only its rejected credentials send these to "b".
+    // Provider "a" is now least used, but its exhausted quota is remembered, so it is not tried again.
+    let mut skipped = gateway
+        .execute(principal(), request("hello"), std::time::Instant::now())
+        .await
+        .unwrap();
+    assert!(
+        matches!(skipped.next().await.unwrap().unwrap(), ProviderEvent::TextDelta(text) if text == "b")
+    );
+    while let Some(event) = skipped.next().await {
+        event.unwrap();
+    }
+    sqlx::query(
+        "UPDATE provider_quota SET observed_at=now()-interval '6 minutes' WHERE provider_id=$1",
+    )
+    .bind(&a)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Provider "a" is still least used, so only its rejected credentials send these to "b".
     for text in ["rejected", "hello"] {
         let mut stream = gateway
             .execute(principal(), request(text), std::time::Instant::now())
@@ -460,7 +478,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
     futures_util::future::join_all(concurrent).await;
     let states = store.provider_states(account_id).await.unwrap();
     assert_eq!(states.len(), 2);
-    assert_eq!(states.iter().map(|s| s.accumulated_tokens).sum::<u64>(), 50);
+    assert_eq!(states.iter().map(|s| s.accumulated_tokens).sum::<u64>(), 55);
     assert_eq!(
         states
             .iter()
@@ -468,7 +486,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
             .unwrap()
             .quota
             .len(),
-        2
+        3
     );
     assert!(
         states
@@ -617,7 +635,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
         .unwrap()
         .0
         .usage;
-    assert_eq!(usage.input_tokens + usage.output_tokens, 57);
+    assert_eq!(usage.input_tokens + usage.output_tokens, 62);
     let mut timed_with_usage = gateway
         .execute(
             principal(),
@@ -668,7 +686,7 @@ async fn postgres_gateway_lifecycle_routing_and_cancellation() {
         .unwrap()
         .0
         .usage;
-    assert_eq!(usage.input_tokens + usage.output_tokens, 61);
+    assert_eq!(usage.input_tokens + usage.output_tokens, 66);
     let totals_match: bool = sqlx::query_scalar("SELECT p.input_tokens=COALESCE(sum(r.input_tokens),0) AND p.output_tokens=COALESCE(sum(r.output_tokens),0) FROM provider_instances p LEFT JOIN requests r ON r.provider_id=p.id WHERE p.id=$1 GROUP BY p.id")
         .bind(&b).fetch_one(&pool).await.unwrap();
     assert!(totals_match);

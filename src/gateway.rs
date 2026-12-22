@@ -307,6 +307,12 @@ impl Gateway {
                     let Ok(next) = policy.select(&model, &context, &routes, &states) else { return Err(error) };
                     let next = routes.swap_remove(next);
                     let next_provider = providers.get(&next.provider_kind).ok_or_else(|| ProxyError::new(ErrorKind::Unavailable, "Provider unavailable"))?.clone();
+                    if matches!(error.kind, ErrorKind::QuotaExceeded)
+                        && let Some(state) = states.iter().find(|state| state.provider_id == route.provider_id)
+                    {
+                        // The policy skips the provider while this observation is fresh, so later requests do not retry it.
+                        store.save_quota(&route.provider_id, state.login_generation, &[QuotaWindow { key: "quota_exceeded".into(), observed_at: Utc::now(), remaining_fraction: 0.0, resets_at: None }]).await?;
+                    }
                     store.reroute_request(request_id, &next.provider_id, &next.upstream_model).await?;
                     tracing::warn!(%request_id, from = %route.provider_id, to = %next.provider_id, error_kind = error.kind.as_str(), "Rerouting request");
                     metrics.finished(&route.provider_id, token_id, "failed", started.elapsed(), None);
