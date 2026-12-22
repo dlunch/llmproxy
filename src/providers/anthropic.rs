@@ -390,7 +390,14 @@ async fn send(
         response = client.post(url).header("x-api-key", api_key).header("anthropic-version", API_VERSION)
             .json(body).send() => response.map_err(|_| ProxyError::new(ErrorKind::Upstream, "Anthropic request failed"))?,
     };
-    check_api_response(response, "Anthropic").await
+    let mut result = check_api_response(response, "Anthropic").await;
+    // Anthropic reports exhausted prepaid credits as an invalid request, not as a rate limit.
+    if let Err(error) = &mut result
+        && error.message.contains("credit balance is too low")
+    {
+        error.kind = ErrorKind::QuotaExceeded;
+    }
+    result
 }
 
 /// Converts one client turn, including its pause_turn resumes, into provider events.

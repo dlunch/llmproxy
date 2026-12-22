@@ -135,6 +135,13 @@ async fn respond(captured: Captured, headers: HeaderMap, body: Value) -> Respons
             )
                 .into_response();
         }
+        "out-of-credits" => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}})),
+            )
+                .into_response();
+        }
         "unauthorized" => return (StatusCode::UNAUTHORIZED, "SECRET").into_response(),
         "rate-limited" => return (StatusCode::TOO_MANY_REQUESTS, "SECRET").into_response(),
         other => panic!("unknown model {other}"),
@@ -595,6 +602,7 @@ async fn maps_upstream_rejections_and_stream_errors() {
     for (model, kind) in [
         ("unauthorized", ErrorKind::CredentialsRejected),
         ("rate-limited", ErrorKind::QuotaExceeded),
+        ("out-of-credits", ErrorKind::QuotaExceeded),
     ] {
         let Err(error) = infer(provider, request(model)).await else {
             panic!("HTTP rejection produced a stream");
