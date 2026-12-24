@@ -30,7 +30,7 @@ The server defaults to `127.0.0.1:8080`. Operational endpoints share the listene
 
 ## Container and Kubernetes
 
-GitHub Actions builds `ghcr.io/dlunch/llmproxy` and `ghcr.io/dlunch/llmproxy-dashboard` independently for `linux/amd64` and `linux/arm64`, on matching native runners. Pull requests build without publishing. Main pushes publish `latest` and `sha-<full-commit>` for both images; `v*` tags publish the tag name and commit tag. Authentication uses the workflow's `GITHUB_TOKEN` with package write permission.
+GitHub Actions builds `ghcr.io/dlunch/llmproxy` and `ghcr.io/dlunch/llmproxy-dashboard` independently for `linux/amd64` and `linux/arm64`, on matching native runners. The dashboard is also built for `linux/arm/v7`. Pull requests build without publishing. Main pushes publish `latest` and `sha-<full-commit>` for both images; `v*` tags publish the tag name and commit tag. Authentication uses the workflow's `GITHUB_TOKEN` with package write permission.
 
 The API image runs as UID/GID 1000 and bundles the unmodified official Claude Code binary. Each build resolves the official latest release and verifies its download against the official SHA-256 manifest. The remote version file participates in Docker's cache key, so a new release invalidates the download layer. Update Claude by rebuilding and deploying a new image. Subscription credentials remain in PostgreSQL. Use `listen = "0.0.0.0:8080"` in the mounted configuration and a database address reachable from the container:
 

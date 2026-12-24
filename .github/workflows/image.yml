@@ -33,6 +33,12 @@ jobs:
           - product: dashboard
             context: ./dashboard
             image_suffix: -dashboard
+          - product: dashboard
+            architecture: armv7
+            platform: linux/arm/v7
+            runner: ubuntu-24.04-arm
+            context: ./dashboard
+            image_suffix: -dashboard
     runs-on: ${{ matrix.runner }}
     env:
       IMAGE: ghcr.io/${{ github.repository }}${{ matrix.image_suffix }}
