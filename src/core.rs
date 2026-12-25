@@ -16,7 +16,9 @@ pub struct AccountUsage {
     pub output_tokens: u64,
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq, serde::Deserialize, serde::Serialize, sqlx::Type)]
+#[derive(
+    Debug, Clone, Copy, Hash, PartialEq, Eq, serde::Deserialize, serde::Serialize, sqlx::Type,
+)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
 pub enum ProviderKind {
@@ -283,6 +285,14 @@ impl ErrorKind {
 pub struct ProxyError {
     pub kind: ErrorKind,
     pub message: String,
+    pub upstream: Option<UpstreamRejection>,
+}
+
+/// The upstream's own answer, which is logged but not sent to the client.
+#[derive(Debug)]
+pub struct UpstreamRejection {
+    pub status: u16,
+    pub body: String,
 }
 
 impl ProxyError {
@@ -290,6 +300,7 @@ impl ProxyError {
         Self {
             kind,
             message: message.into(),
+            upstream: None,
         }
     }
 }
@@ -298,6 +309,7 @@ pub struct Route {
     pub model: String,
     pub provider_id: String,
     pub provider_kind: ProviderKind,
+    pub provider_label: String,
     pub upstream_model: String,
     pub priority: i32,
 }

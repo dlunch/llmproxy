@@ -11,7 +11,7 @@ use tokio_util::{
     sync::CancellationToken,
 };
 
-use super::{check_api_response, invalid_request, openai};
+use super::{check_api_response, openai, rejection};
 use crate::{
     core::{
         Content, ContentPart, ErrorKind, EventStream, FinishReason, ImageRequest, InferenceRequest,
@@ -73,7 +73,12 @@ impl OpenAiCompatibleProvider {
         };
         // OpenRouter answers 403 when moderation flags one request, so it does not reject the key.
         if response.status() == StatusCode::FORBIDDEN {
-            return Err(invalid_request(response, NAME).await);
+            return Err(rejection(
+                response,
+                ErrorKind::InvalidRequest,
+                format!("{NAME} rejected the request"),
+            )
+            .await);
         }
         check_api_response(response, NAME).await
     }

@@ -13,7 +13,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    core::{ErrorKind, Provider, ProviderKind, ProxyError, Usage},
+    core::{ErrorKind, Provider, ProviderKind, ProxyError, UpstreamRejection, Usage},
     metrics::{Metrics, Stage},
     store::{PgStore, ProviderCredentials},
 };
@@ -93,51 +93,47 @@ async fn read_credentials(
 }
 
 async fn check_api_response(response: Response, provider: &str) -> Result<Response, ProxyError> {
-    match response.status() {
+    let (kind, message) = match response.status() {
         status if status.is_success() => return Ok(response),
-        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {}
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {
+            (ErrorKind::InvalidRequest, "rejected the request")
+        }
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            return Err(ProxyError::new(
-                ErrorKind::CredentialsRejected,
-                format!("{provider} rejected the API key"),
-            ));
+            (ErrorKind::CredentialsRejected, "rejected the API key")
         }
-        StatusCode::PAYMENT_REQUIRED => {
-            return Err(ProxyError::new(
-                ErrorKind::QuotaExceeded,
-                format!("{provider} credits are exhausted"),
-            ));
-        }
-        StatusCode::TOO_MANY_REQUESTS => {
-            return Err(ProxyError::new(
-                ErrorKind::QuotaExceeded,
-                format!("{provider} rate limit reached"),
-            ));
-        }
-        _ => {
-            return Err(ProxyError::new(
-                ErrorKind::Upstream,
-                format!("{provider} request rejected"),
-            ));
-        }
-    }
-    Err(invalid_request(response, provider).await)
+        StatusCode::PAYMENT_REQUIRED => (ErrorKind::QuotaExceeded, "credits are exhausted"),
+        StatusCode::TOO_MANY_REQUESTS => (ErrorKind::QuotaExceeded, "rate limit reached"),
+        _ => (ErrorKind::Upstream, "request rejected"),
+    };
+    Err(rejection(response, kind, format!("{provider} {message}")).await)
 }
 
 /// Only an invalid request forwards the upstream explanation to the client.
-async fn invalid_request(mut response: Response, provider: &str) -> ProxyError {
-    let mut error = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
-        if error.len() + chunk.len() > 1024 * 1024 {
-            break;
+async fn rejection(mut response: Response, kind: ErrorKind, message: String) -> ProxyError {
+    let status = response.status();
+    let mut body = Vec::new();
+    // An unauthorized response can quote the credentials, which must not reach the logs.
+    if status != StatusCode::UNAUTHORIZED {
+        while let Ok(Some(chunk)) = response.chunk().await {
+            if body.len() + chunk.len() > 1024 * 1024 {
+                break;
+            }
+            body.extend_from_slice(&chunk);
         }
-        error.extend_from_slice(&chunk);
     }
-    let message = serde_json::from_slice::<Value>(&error)
-        .ok()
-        .and_then(|error| error["error"]["message"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| format!("{provider} rejected the request"));
-    ProxyError::new(ErrorKind::InvalidRequest, message)
+    let mut error = ProxyError::new(kind, message);
+    if matches!(kind, ErrorKind::InvalidRequest)
+        && let Ok(explanation) = serde_json::from_slice::<Value>(&body)
+        && let Some(explanation) = explanation["error"]["message"].as_str()
+    {
+        error.message = explanation.to_owned();
+    }
+    body.truncate(4096);
+    error.upstream = Some(UpstreamRejection {
+        status: status.as_u16(),
+        body: String::from_utf8_lossy(&body).into_owned(),
+    });
+    error
 }
 
 pub(crate) fn credentials_need_refresh(

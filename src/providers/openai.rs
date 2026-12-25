@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     check_api_response,
     codex::{self, CodexAuth},
-    read_credentials,
+    read_credentials, rejection,
 };
 use crate::{
     core::{
@@ -145,7 +145,7 @@ impl OpenAiProvider {
             StatusCode::TOO_MANY_REQUESTS => ErrorKind::QuotaExceeded,
             _ => ErrorKind::Upstream,
         };
-        Err(ProxyError::new(kind, "Codex request rejected"))
+        Err(rejection(response, kind, "Codex request rejected".into()).await)
     }
 }
 

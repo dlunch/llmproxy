@@ -292,6 +292,9 @@ async fn a_refused_request_does_not_reject_the_api_key() {
             .unwrap();
         assert_eq!(error.kind.as_str(), kind.as_str(), "{status}");
         assert_eq!(error.message == "flagged", status == "403");
+        let upstream = error.upstream.unwrap();
+        assert_eq!(upstream.status.to_string(), status);
+        assert_eq!(upstream.body.contains("flagged"), status != "401");
     }
     fixture.cleanup().await;
 }

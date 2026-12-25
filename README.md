@@ -12,7 +12,7 @@ A Rust LLM proxy for subscriptions and API keys with separate API, gateway, and 
 - Accounts support multiple API tokens. PostgreSQL records request metadata and token usage per account.
 - Email/password management login, signup codes, provider login, routing configuration, and per-token metrics.
 - An English static dashboard served by a separate Nginx image, calling the API directly from the browser.
-- JSON request/response and operational logs on stdout; Prometheus at `/metrics` and liveness at `/health`.
+- JSON request/response and operational logs on stdout, including the provider, status, and explanation of each upstream rejection; Prometheus at `/metrics` and liveness at `/health`.
 
 ## Run
 

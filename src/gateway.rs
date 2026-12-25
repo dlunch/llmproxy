@@ -294,9 +294,24 @@ impl Gateway {
                         result = call(provider.clone(), route.provider_id.clone(), route.upstream_model.clone(), attempt.expect("request is kept while routes remain"), task_cancellation.clone()) => result,
                     };
                     let error = match result {
-                        Err(error) if matches!(error.kind, ErrorKind::QuotaExceeded | ErrorKind::CredentialsRejected) => error,
-                        result => break result?,
+                        Ok(stream) => break stream,
+                        Err(error) => error,
                     };
+                    tracing::warn!(
+                        %request_id,
+                        provider_id = %route.provider_id,
+                        provider_label = %route.provider_label,
+                        provider_kind = ?route.provider_kind,
+                        upstream_model = %route.upstream_model,
+                        error_kind = error.kind.as_str(),
+                        error = %error,
+                        upstream_status = error.upstream.as_ref().map(|upstream| upstream.status),
+                        upstream_body = error.upstream.as_ref().map(|upstream| upstream.body.as_str()),
+                        "Provider request failed"
+                    );
+                    if !matches!(error.kind, ErrorKind::QuotaExceeded | ErrorKind::CredentialsRejected) {
+                        return Err(error);
+                    }
                     if matches!(error.kind, ErrorKind::CredentialsRejected)
                         && let Some(state) = states.iter().find(|state| state.provider_id == route.provider_id)
                     {
@@ -314,7 +329,7 @@ impl Gateway {
                         store.save_quota(&route.provider_id, state.login_generation, &[QuotaWindow { key: "quota_exceeded".into(), observed_at: Utc::now(), remaining_fraction: 0.0, resets_at: None }]).await?;
                     }
                     store.reroute_request(request_id, &next.provider_id, &next.upstream_model).await?;
-                    tracing::warn!(%request_id, from = %route.provider_id, to = %next.provider_id, error_kind = error.kind.as_str(), "Rerouting request");
+                    tracing::warn!(%request_id, from = %route.provider_id, to = %next.provider_id, to_label = %next.provider_label, error_kind = error.kind.as_str(), "Rerouting request");
                     metrics.finished(&route.provider_id, token_id, "failed", started.elapsed(), None);
                     metrics.started(&next.provider_id, token_id);
                     route = next;

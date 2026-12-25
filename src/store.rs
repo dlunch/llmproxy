@@ -167,7 +167,7 @@ impl PgStore {
         account_id: Uuid,
         model: &str,
     ) -> Result<(RoutingContext, Vec<Route>), ProxyError> {
-        let rows = sqlx::query("SELECT a.input_tokens,a.output_tokens,a.routing_strategy,m.model,m.provider_id,m.upstream_model,m.priority,p.kind FROM accounts a LEFT JOIN (provider_instances p JOIN provider_models m ON m.provider_id=p.id AND m.model=$2) ON p.account_id=a.id AND p.enabled AND p.kind IS NOT NULL WHERE a.id=$1 AND a.enabled ORDER BY m.provider_id")
+        let rows = sqlx::query("SELECT a.input_tokens,a.output_tokens,a.routing_strategy,m.model,m.provider_id,m.upstream_model,m.priority,p.kind,p.label FROM accounts a LEFT JOIN (provider_instances p JOIN provider_models m ON m.provider_id=p.id AND m.model=$2) ON p.account_id=a.id AND p.enabled AND p.kind IS NOT NULL WHERE a.id=$1 AND a.enabled ORDER BY m.provider_id")
             .bind(account_id).bind(model).fetch_all(&self.pool).await?;
         let first = rows
             .first()
@@ -187,6 +187,7 @@ impl PgStore {
                     model: row.try_get("model")?,
                     provider_id,
                     provider_kind: row.try_get("kind")?,
+                    provider_label: row.try_get("label")?,
                     upstream_model: row.try_get("upstream_model")?,
                     priority: row.try_get("priority")?,
                 });
