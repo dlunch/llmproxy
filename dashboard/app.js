@@ -10,7 +10,7 @@ const compact = new Intl.NumberFormat("en-US", { notation: "compact" });
 const days = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
 const hours = new Intl.DateTimeFormat("en-US", { hour: "numeric" });
 const dayHours = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric" });
-const apiKeyKinds = new Set(["anthropic", "openai"]);
+const apiKeyKinds = new Set(["anthropic", "openai", "openai_compatible"]);
 const viewNames = { overview: "Overview", tokens: "API tokens", providers: "Providers", routing: "Model routing", account: "Account" };
 const state = {
   apiUrl: "", epoch: 0, controller: new AbortController(), account: null,
@@ -61,6 +61,7 @@ function explain(error) {
     "A provider login is already processing": "Sign-in is already in progress for this provider. Please try again shortly.",
     "API key must contain 1 to 1024 printable ASCII characters": "Enter the API key exactly as issued, without spaces.",
     "This provider does not accept an API key": "This provider signs in with a subscription account instead of an API key.",
+    "Base URL must be an HTTP or HTTPS URL without credentials, a query, or a fragment": "Enter an HTTP or HTTPS base URL without credentials, a query, or a fragment.",
     "This provider uses an API key instead of a login": "This provider uses an API key. Save the key on its card.",
   };
   return messages[error.message] || error.message || "The request could not be completed. Please try again.";
@@ -541,7 +542,7 @@ function renderProviders() {
       card.dataset.providerId = provider.id;
       const heading = element("div", "panel-heading");
       const kind = element("div", "provider-kind");
-      const [icon, title] = { codex: ["O", "Codex"], claude: ["C", "Claude"], anthropic: ["A", "Anthropic API"], openai: ["O", "OpenAI API"] }[provider.kind];
+      const [icon, title] = { codex: ["O", "Codex"], claude: ["C", "Claude"], anthropic: ["A", "Anthropic API"], openai: ["O", "OpenAI API"], openai_compatible: ["O", "OpenAI-compatible API"] }[provider.kind];
       kind.append(element("span", "provider-icon", icon), element("h2", "", title));
       heading.append(kind);
       card.append(heading, element("span", "badge provider-state"));
@@ -573,15 +574,23 @@ function renderProviders() {
       message.id = `provider-message-${provider.id}`;
       message.setAttribute("role", "status");
       message.hidden = true;
-      form.append(label, input, enabledLabel, actions, message);
+      form.append(label, input);
+      if (provider.kind === "openai_compatible") {
+        const endpoint = element("div", "provider-endpoint");
+        endpoint.append(...endpointFields(provider.id));
+        form.append(endpoint);
+      }
+      form.append(enabledLabel, actions, message);
       form.addEventListener("submit", (event) => {
         event.preventDefault();
         submit(form, message.id, async (data) => {
-          const updated = await api(`/providers/${encodeURIComponent(provider.id)}`, { method: "PATCH", body: { label: data.get("label").trim(), enabled: data.get("enabled") === "on" } });
+          const updated = await api(`/providers/${encodeURIComponent(provider.id)}`, { method: "PATCH", body: { label: data.get("label").trim(), enabled: data.get("enabled") === "on", ...(provider.kind === "openai_compatible" && { base_url: data.get("base_url"), api: data.get("api") }) } });
           state.providerVersion += 1;
           state.providers = state.providers.map((item) => item.id === updated.id ? updated : item);
-          input.value = updated.label;
-          input.dataset.saved = updated.label;
+          for (const field of form.querySelectorAll("[name=label],[name=base_url],[name=api]")) {
+            field.value = updated[field.name];
+            field.dataset.saved = updated[field.name];
+          }
           enabled.checked = updated.enabled;
           enabled.dataset.saved = String(updated.enabled);
           renderProviders();
@@ -593,10 +602,11 @@ function renderProviders() {
       card.append(form);
       if (apiKeyKinds.has(provider.kind)) card.append(apiKeyForm(provider.id));
     }
-    const input = card.querySelector("input[name=label]");
     const enabled = card.querySelector("input[name=enabled]");
-    if (input.dataset.saved === undefined || input.value === input.dataset.saved) input.value = provider.label;
-    input.dataset.saved = provider.label;
+    for (const field of card.querySelectorAll("[name=label],[name=base_url],[name=api]")) {
+      if (field.dataset.saved === undefined || field.value === field.dataset.saved) field.value = provider[field.name];
+      field.dataset.saved = provider[field.name];
+    }
     if (enabled.dataset.saved === undefined || String(enabled.checked) === enabled.dataset.saved) enabled.checked = provider.enabled;
     enabled.dataset.saved = String(provider.enabled);
     const badge = card.querySelector(".provider-state");
@@ -612,6 +622,26 @@ function renderProviders() {
     cards.push(card);
   }
   list.replaceChildren(...cards);
+}
+
+function endpointFields(id) {
+  const url = element("input");
+  url.type = "url";
+  url.name = "base_url";
+  url.maxLength = 2048;
+  url.required = true;
+  url.placeholder = "https://openrouter.ai/api/v1";
+  const protocol = element("select");
+  protocol.name = "api";
+  protocol.append(new Option("Chat Completions", "chat_completions"), new Option("Responses", "responses"));
+  return [[url, "Base URL"], [protocol, "API protocol"]].map(([control, title]) => {
+    const field = element("div");
+    const label = element("label", "", title);
+    control.id = `provider-${control.name}-${id}`;
+    label.htmlFor = control.id;
+    field.append(label, control);
+    return field;
+  });
 }
 
 function apiKeyForm(providerId) {
@@ -891,11 +921,18 @@ document.getElementById("copy-token").addEventListener("click", async () => {
   }
 });
 
+document.getElementById("provider-kind").addEventListener("change", (event) => {
+  const endpoint = document.getElementById("provider-endpoint");
+  const compatible = event.target.value === "openai_compatible";
+  // Created on demand because a hidden required field would block submission.
+  endpoint.replaceChildren(...(compatible ? endpointFields("new") : []));
+  endpoint.hidden = !compatible;
+});
 document.getElementById("provider-form").addEventListener("submit", (event) => {
   event.preventDefault();
   submit(event.currentTarget, "provider-message", async (data) => {
     if (!state.providers) throw new Error("Wait for the provider list to load, then try again.");
-    const provider = await api("/providers", { method: "POST", body: { kind: data.get("kind"), label: data.get("label").trim() } });
+    const provider = await api("/providers", { method: "POST", body: Object.fromEntries(data) });
     state.providerVersion += 1;
     state.providers.push(provider);
     document.getElementById("provider-label").value = "";

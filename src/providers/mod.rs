@@ -2,6 +2,7 @@ pub mod anthropic;
 pub mod claude;
 pub mod codex;
 pub mod openai;
+pub mod openai_compatible;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -91,10 +92,7 @@ async fn read_credentials(
     }
 }
 
-async fn check_api_response(
-    mut response: Response,
-    provider: &str,
-) -> Result<Response, ProxyError> {
+async fn check_api_response(response: Response, provider: &str) -> Result<Response, ProxyError> {
     match response.status() {
         status if status.is_success() => return Ok(response),
         StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {}
@@ -102,6 +100,12 @@ async fn check_api_response(
             return Err(ProxyError::new(
                 ErrorKind::CredentialsRejected,
                 format!("{provider} rejected the API key"),
+            ));
+        }
+        StatusCode::PAYMENT_REQUIRED => {
+            return Err(ProxyError::new(
+                ErrorKind::QuotaExceeded,
+                format!("{provider} credits are exhausted"),
             ));
         }
         StatusCode::TOO_MANY_REQUESTS => {
@@ -117,7 +121,11 @@ async fn check_api_response(
             ));
         }
     }
-    // Only an invalid request forwards the upstream explanation to the client.
+    Err(invalid_request(response, provider).await)
+}
+
+/// Only an invalid request forwards the upstream explanation to the client.
+async fn invalid_request(mut response: Response, provider: &str) -> ProxyError {
     let mut error = Vec::new();
     while let Ok(Some(chunk)) = response.chunk().await {
         if error.len() + chunk.len() > 1024 * 1024 {
@@ -129,7 +137,7 @@ async fn check_api_response(
         .ok()
         .and_then(|error| error["error"]["message"].as_str().map(str::to_owned))
         .unwrap_or_else(|| format!("{provider} rejected the request"));
-    Err(ProxyError::new(ErrorKind::InvalidRequest, message))
+    ProxyError::new(ErrorKind::InvalidRequest, message)
 }
 
 pub(crate) fn credentials_need_refresh(

@@ -252,87 +252,7 @@ impl Provider for OpenAiProvider {
         request: InferenceRequest,
         cancellation: CancellationToken,
     ) -> Result<EventStream, ProxyError> {
-        let public_api = matches!(self.auth, OpenAiAuth::ApiKey);
-        let mut input = Vec::with_capacity(request.messages.len());
-        for mut message in request.messages {
-            if matches!(message.role, Role::Tool) {
-                let mut item =
-                    json!({"type":"function_call_output", "call_id":message.tool_call_id});
-                item["output"] = match message.content.as_mut_slice() {
-                    [
-                        ContentPart {
-                            content: Content::Text(text),
-                            ..
-                        },
-                    ] => Value::String(std::mem::take(text)),
-                    _ => content_parts(message.content, "input_text", public_api),
-                };
-                input.push(item);
-                continue;
-            }
-            let (role, content_type) = match message.role {
-                Role::System if public_api => ("system", "input_text"),
-                Role::System | Role::Developer => ("developer", "input_text"),
-                Role::User => ("user", "input_text"),
-                Role::Assistant => ("assistant", "output_text"),
-                Role::Tool => unreachable!(),
-            };
-            if !message.content.is_empty() || message.tool_calls.is_empty() {
-                let mut item = json!({"type":"message", "role":role});
-                item["content"] = content_parts(message.content, content_type, public_api);
-                input.push(item);
-            }
-            for call in message.tool_calls {
-                input.push(json!({"type":"function_call", "call_id":call.id, "name":call.name, "arguments":call.arguments}));
-            }
-        }
-        let tools: Vec<_> = request
-            .tools
-            .into_iter()
-            .filter_map(|tool| match tool {
-                Tool::CodeInterpreter => public_api
-                    .then(|| json!({"type":"code_interpreter","container":{"type":"auto"}})),
-                Tool::WebSearch => Some(json!({"type":"web_search"})),
-                Tool::Function(function) => {
-                    let mut tool = json!({"type":"function", "name":function.name});
-                    tool["parameters"] = function.parameters;
-                    if let Some(description) = function.description {
-                        tool["description"] = json!(description);
-                    }
-                    if let Some(strict) = function.strict {
-                        tool["strict"] = json!(strict);
-                    }
-                    Some(tool)
-                }
-            })
-            .collect();
-        let tool_choice = match request.tool_choice {
-            ToolChoice::Auto => json!("auto"),
-            ToolChoice::None => json!("none"),
-            ToolChoice::Required => json!("required"),
-            ToolChoice::Function(name) => json!({"type":"function", "name":name}),
-        };
-        let mut body = json!({"model":request.model, "stream":true, "store":false, "parallel_tool_calls":false});
-        if public_api {
-            if let Some(limit) = request.max_output_tokens {
-                body["max_output_tokens"] = json!(limit);
-            }
-            if let Some(temperature) = request.temperature {
-                body["temperature"] = json!(temperature);
-            }
-            if let Some(top_p) = request.top_p {
-                body["top_p"] = json!(top_p);
-            }
-        } else {
-            body["reasoning"] = Value::Null;
-            body["include"] = json!([]);
-        }
-        body["input"] = Value::Array(input);
-        body["tools"] = Value::Array(tools);
-        body["tool_choice"] = tool_choice;
-        if let Some(key) = request.prompt_cache_key {
-            body["prompt_cache_key"] = Value::String(key);
-        }
+        let body = responses_body(request, matches!(self.auth, OpenAiAuth::ApiKey));
         let upstream = self
             .client
             .post(&self.responses_url)
@@ -342,150 +262,244 @@ impl Provider for OpenAiProvider {
         let (response, generation) = self.send(provider_id, upstream, &cancellation).await?;
         let quota =
             generation.map(|generation| (self.store.clone(), provider_id.to_owned(), generation));
-        Ok(Box::pin(async_stream::try_stream! {
-            let mut chunks = response.bytes_stream();
-            let mut line = Vec::new();
-            let mut data = Vec::new();
-            let mut terminated = false;
-            let mut calls = HashMap::<String, FunctionState>::new();
-            let mut text_parts = HashMap::<(u64, u64), (usize, usize)>::new();
-            let mut text_characters = 0usize;
-            'stream: loop {
-                let next = tokio::select! {
-                    _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
-                    next = chunks.next() => Ok(next),
-                }?;
-                let Some(chunk) = next else { break; };
-                let chunk = chunk.map_err(|_| ProxyError::new(ErrorKind::Upstream, "OpenAI stream failed"))?;
-                for byte in chunk {
-                    if byte != b'\n' {
-                        if line.len() + data.len() >= MAX_FRAME_BYTES {
-                            Err(ProxyError::new(ErrorKind::Upstream, "OpenAI stream event too large"))?;
-                        }
-                        line.push(byte);
-                        continue;
+        Ok(responses_stream(response, quota, cancellation))
+    }
+}
+
+pub(super) fn responses_body(request: InferenceRequest, public_api: bool) -> Value {
+    let mut input = Vec::with_capacity(request.messages.len());
+    for mut message in request.messages {
+        if matches!(message.role, Role::Tool) {
+            let mut item = json!({"type":"function_call_output", "call_id":message.tool_call_id});
+            item["output"] = match message.content.as_mut_slice() {
+                [
+                    ContentPart {
+                        content: Content::Text(text),
+                        ..
+                    },
+                ] => Value::String(std::mem::take(text)),
+                _ => content_parts(message.content, "input_text", public_api),
+            };
+            input.push(item);
+            continue;
+        }
+        let (role, content_type) = match message.role {
+            Role::System if public_api => ("system", "input_text"),
+            Role::System | Role::Developer => ("developer", "input_text"),
+            Role::User => ("user", "input_text"),
+            Role::Assistant => ("assistant", "output_text"),
+            Role::Tool => unreachable!(),
+        };
+        if !message.content.is_empty() || message.tool_calls.is_empty() {
+            let mut item = json!({"type":"message", "role":role});
+            item["content"] = content_parts(message.content, content_type, public_api);
+            input.push(item);
+        }
+        for call in message.tool_calls {
+            input.push(json!({"type":"function_call", "call_id":call.id, "name":call.name, "arguments":call.arguments}));
+        }
+    }
+    let tools: Vec<_> = request
+        .tools
+        .into_iter()
+        .filter_map(|tool| match tool {
+            Tool::CodeInterpreter => {
+                public_api.then(|| json!({"type":"code_interpreter","container":{"type":"auto"}}))
+            }
+            Tool::WebSearch => Some(json!({"type":"web_search"})),
+            Tool::Function(function) => {
+                let mut tool = json!({"type":"function", "name":function.name});
+                tool["parameters"] = function.parameters;
+                if let Some(description) = function.description {
+                    tool["description"] = json!(description);
+                }
+                if let Some(strict) = function.strict {
+                    tool["strict"] = json!(strict);
+                }
+                Some(tool)
+            }
+        })
+        .collect();
+    let tool_choice = match request.tool_choice {
+        ToolChoice::Auto => json!("auto"),
+        ToolChoice::None => json!("none"),
+        ToolChoice::Required => json!("required"),
+        ToolChoice::Function(name) => json!({"type":"function", "name":name}),
+    };
+    let mut body =
+        json!({"model":request.model, "stream":true, "store":false, "parallel_tool_calls":false});
+    if public_api {
+        if let Some(limit) = request.max_output_tokens {
+            body["max_output_tokens"] = json!(limit);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = json!(temperature);
+        }
+        if let Some(top_p) = request.top_p {
+            body["top_p"] = json!(top_p);
+        }
+    } else {
+        body["reasoning"] = Value::Null;
+        body["include"] = json!([]);
+    }
+    body["input"] = Value::Array(input);
+    body["tools"] = Value::Array(tools);
+    body["tool_choice"] = tool_choice;
+    if let Some(key) = request.prompt_cache_key {
+        body["prompt_cache_key"] = Value::String(key);
+    }
+    body
+}
+
+/// `quota` identifies the login whose Codex rate-limit events are saved.
+pub(super) fn responses_stream(
+    response: Response,
+    quota: Option<(PgStore, String, i64)>,
+    cancellation: CancellationToken,
+) -> EventStream {
+    Box::pin(async_stream::try_stream! {
+        let mut chunks = response.bytes_stream();
+        let mut line = Vec::new();
+        let mut data = Vec::new();
+        let mut terminated = false;
+        let mut calls = HashMap::<String, FunctionState>::new();
+        let mut text_parts = HashMap::<(u64, u64), (usize, usize)>::new();
+        let mut text_characters = 0usize;
+        'stream: loop {
+            let next = tokio::select! {
+                _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
+                next = chunks.next() => Ok(next),
+            }?;
+            let Some(chunk) = next else { break; };
+            let chunk = chunk.map_err(|_| ProxyError::new(ErrorKind::Upstream, "OpenAI stream failed"))?;
+            for byte in chunk {
+                if byte != b'\n' {
+                    if line.len() + data.len() >= MAX_FRAME_BYTES {
+                        Err(ProxyError::new(ErrorKind::Upstream, "OpenAI stream event too large"))?;
                     }
-                    if line.last() == Some(&b'\r') { line.pop(); }
-                    if line.is_empty() {
-                        if data.is_empty() { continue; }
-                        let mut event: Value = serde_json::from_slice(&data)
-                            .map_err(|_| ProxyError::new(ErrorKind::Upstream, "Malformed OpenAI stream event"))?;
-                        data.clear();
-                        match event["type"].as_str() {
-                            Some("response.output_text.delta") => {
-                                let delta = match event["delta"].take() {
-                                    Value::String(delta) => delta,
-                                    _ => Err(ProxyError::new(ErrorKind::Upstream, "Malformed OpenAI text event"))?,
-                                };
-                                let characters = delta.chars().count();
-                                if let (Some(output), Some(content)) = (event["output_index"].as_u64(), event["content_index"].as_u64()) {
-                                    let (start, length) = text_parts.entry((output, content)).or_insert((text_characters, 0));
-                                    if *start + *length != text_characters {
-                                        Err(ProxyError::new(ErrorKind::Upstream, "Interleaved OpenAI text parts are unsupported"))?;
-                                    }
-                                    *length += characters;
+                    line.push(byte);
+                    continue;
+                }
+                if line.last() == Some(&b'\r') { line.pop(); }
+                if line.is_empty() {
+                    if data.is_empty() { continue; }
+                    let mut event: Value = serde_json::from_slice(&data)
+                        .map_err(|_| ProxyError::new(ErrorKind::Upstream, "Malformed OpenAI stream event"))?;
+                    data.clear();
+                    match event["type"].as_str() {
+                        Some("response.output_text.delta") => {
+                            let delta = match event["delta"].take() {
+                                Value::String(delta) => delta,
+                                _ => Err(ProxyError::new(ErrorKind::Upstream, "Malformed OpenAI text event"))?,
+                            };
+                            let characters = delta.chars().count();
+                            if let (Some(output), Some(content)) = (event["output_index"].as_u64(), event["content_index"].as_u64()) {
+                                let (start, length) = text_parts.entry((output, content)).or_insert((text_characters, 0));
+                                if *start + *length != text_characters {
+                                    Err(ProxyError::new(ErrorKind::Upstream, "Interleaved OpenAI text parts are unsupported"))?;
                                 }
-                                text_characters += characters;
-                                yield ProviderEvent::TextDelta(delta);
+                                *length += characters;
                             }
-                            Some("response.output_item.added" | "response.output_item.done") => {
-                                let item = &event["item"];
-                                if item["type"] == "function_call" {
-                                    if let Some(delta) = function_item(item, &mut calls, event["type"] == "response.output_item.done")? {
+                            text_characters += characters;
+                            yield ProviderEvent::TextDelta(delta);
+                        }
+                        Some("response.output_item.added" | "response.output_item.done") => {
+                            let item = &event["item"];
+                            if item["type"] == "function_call" {
+                                if let Some(delta) = function_item(item, &mut calls, event["type"] == "response.output_item.done")? {
+                                    yield delta;
+                                }
+                            } else if matches!(item["type"].as_str(), Some("web_search_call" | "code_interpreter_call")) {
+                                yield server_tool_item(&mut event["item"])?;
+                            }
+                        }
+                        Some("response.function_call_arguments.delta" | "response.function_call_arguments.done") => {
+                            let key = event["item_id"].as_str().ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid OpenAI tool event"))?;
+                            let call = calls.get_mut(key).ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "OpenAI tool arguments without call"))?;
+                            let done = event["type"] == "response.function_call_arguments.done";
+                            let arguments = event[if done {"arguments"} else {"delta"}].as_str()
+                                .ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid OpenAI tool arguments"))?;
+                            if let Some(delta) = call.append(arguments, done)? { yield delta; }
+                        }
+                        Some(kind) if kind.starts_with("response.web_search_call.") || kind.starts_with("response.code_interpreter_call.") => {
+                            let status = match kind.rsplit('.').next() {
+                                Some("in_progress") => ServerToolStatus::InProgress,
+                                Some("searching" | "interpreting") => ServerToolStatus::Running,
+                                Some("completed") => ServerToolStatus::Completed,
+                                _ => continue,
+                            };
+                            let call = if kind.starts_with("response.web_search_call.") {
+                                ServerToolCall::WebSearch(None)
+                            } else {
+                                ServerToolCall::CodeInterpreter { code: None }
+                            };
+                            let Value::String(id) = event["item_id"].take() else {
+                                Err(ProxyError::new(ErrorKind::Upstream, "Invalid OpenAI server tool event"))?
+                            };
+                            yield ProviderEvent::ServerTool { id, call, status };
+                        }
+                        Some("response.output_text.annotation.added") => {
+                            let annotation = &event["annotation"];
+                            if annotation["type"] == "url_citation" {
+                                let part = event["output_index"].as_u64().zip(event["content_index"].as_u64())
+                                    .and_then(|key| text_parts.get(&key))
+                                    .ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "OpenAI citation has no text part"))?;
+                                yield citation(annotation, part.0, part.1)?;
+                            }
+                        }
+                        Some("codex.rate_limits") => {
+                            let Some((store, provider_id, generation)) = &quota else { continue; };
+                            let windows = codex::quota_event(&event);
+                            store.save_quota(provider_id, *generation, &windows).await?;
+                        }
+                        Some("response.completed" | "response.incomplete" | "response.failed") => {
+                            if let Some(output) = event["response"]["output"].as_array() {
+                                for item in output.iter().filter(|item| item["type"] == "function_call") {
+                                    if let Some(delta) = function_item(item, &mut calls, true)? {
                                         yield delta;
                                     }
-                                } else if matches!(item["type"].as_str(), Some("web_search_call" | "code_interpreter_call")) {
-                                    yield server_tool_item(&mut event["item"])?;
                                 }
                             }
-                            Some("response.function_call_arguments.delta" | "response.function_call_arguments.done") => {
-                                let key = event["item_id"].as_str().ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid OpenAI tool event"))?;
-                                let call = calls.get_mut(key).ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "OpenAI tool arguments without call"))?;
-                                let done = event["type"] == "response.function_call_arguments.done";
-                                let arguments = event[if done {"arguments"} else {"delta"}].as_str()
-                                    .ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "Invalid OpenAI tool arguments"))?;
-                                if let Some(delta) = call.append(arguments, done)? { yield delta; }
-                            }
-                            Some(kind) if kind.starts_with("response.web_search_call.") || kind.starts_with("response.code_interpreter_call.") => {
-                                let status = match kind.rsplit('.').next() {
-                                    Some("in_progress") => ServerToolStatus::InProgress,
-                                    Some("searching" | "interpreting") => ServerToolStatus::Running,
-                                    Some("completed") => ServerToolStatus::Completed,
-                                    _ => continue,
+                            if let Some(usage) = event["response"].get("usage").filter(|usage| !usage.is_null()) {
+                                let input_tokens = usage["input_tokens"].as_u64();
+                                let output_tokens = usage["output_tokens"].as_u64();
+                                let cached_tokens = match &usage["input_tokens_details"]["cached_tokens"] {
+                                    Value::Null => Some(0),
+                                    value => value.as_u64(),
                                 };
-                                let call = if kind.starts_with("response.web_search_call.") {
-                                    ServerToolCall::WebSearch(None)
+                                if let (Some(input_tokens), Some(cached_tokens), Some(output_tokens)) = (input_tokens, cached_tokens, output_tokens) {
+                                    yield ProviderEvent::Usage(Usage { input_tokens, cached_tokens, output_tokens, cost_usd: usage["cost"].as_f64() });
                                 } else {
-                                    ServerToolCall::CodeInterpreter { code: None }
-                                };
-                                let Value::String(id) = event["item_id"].take() else {
-                                    Err(ProxyError::new(ErrorKind::Upstream, "Invalid OpenAI server tool event"))?
-                                };
-                                yield ProviderEvent::ServerTool { id, call, status };
-                            }
-                            Some("response.output_text.annotation.added") => {
-                                let annotation = &event["annotation"];
-                                if annotation["type"] == "url_citation" {
-                                    let part = event["output_index"].as_u64().zip(event["content_index"].as_u64())
-                                        .and_then(|key| text_parts.get(&key))
-                                        .ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "OpenAI citation has no text part"))?;
-                                    yield citation(annotation, part.0, part.1)?;
+                                    Err(ProxyError::new(ErrorKind::Upstream, "Invalid OpenAI usage"))?;
                                 }
                             }
-                            Some("codex.rate_limits") => {
-                                let Some((store, provider_id, generation)) = &quota else { continue; };
-                                let windows = codex::quota_event(&event);
-                                store.save_quota(provider_id, *generation, &windows).await?;
-                            }
-                            Some("response.completed" | "response.incomplete" | "response.failed") => {
-                                if let Some(output) = event["response"]["output"].as_array() {
-                                    for item in output.iter().filter(|item| item["type"] == "function_call") {
-                                        if let Some(delta) = function_item(item, &mut calls, true)? {
-                                            yield delta;
-                                        }
+                            let finish = match event["type"].as_str() {
+                                Some("response.completed") if event["response"].is_object() => {
+                                    if calls.values().any(|call| !call.completed) {
+                                        Err(ProxyError::new(ErrorKind::Upstream, "OpenAI response contains unfinished tool calls"))?;
                                     }
-                                }
-                                if let Some(usage) = event["response"].get("usage").filter(|usage| !usage.is_null()) {
-                                    let input_tokens = usage["input_tokens"].as_u64();
-                                    let output_tokens = usage["output_tokens"].as_u64();
-                                    let cached_tokens = match &usage["input_tokens_details"]["cached_tokens"] {
-                                        Value::Null => Some(0),
-                                        value => value.as_u64(),
-                                    };
-                                    if let (Some(input_tokens), Some(cached_tokens), Some(output_tokens)) = (input_tokens, cached_tokens, output_tokens) {
-                                        yield ProviderEvent::Usage(Usage { input_tokens, cached_tokens, output_tokens, cost_usd: None });
-                                    } else {
-                                        Err(ProxyError::new(ErrorKind::Upstream, "Invalid OpenAI usage"))?;
-                                    }
-                                }
-                                let finish = match event["type"].as_str() {
-                                    Some("response.completed") if event["response"].is_object() => {
-                                        if calls.values().any(|call| !call.completed) {
-                                            Err(ProxyError::new(ErrorKind::Upstream, "OpenAI response contains unfinished tool calls"))?;
-                                        }
-                                        if calls.is_empty() { FinishReason::Stop } else { FinishReason::ToolCalls }
-                                    },
-                                    Some("response.incomplete") if event["response"]["incomplete_details"]["reason"] == "max_output_tokens" => FinishReason::Length,
-                                    _ => Err(ProxyError::new(ErrorKind::Upstream, "OpenAI generation failed or incomplete"))?,
-                                };
-                                yield ProviderEvent::Finished(finish);
-                                terminated = true;
-                                break 'stream;
-                            }
-                            Some("error") => Err(ProxyError::new(ErrorKind::Upstream, "OpenAI generation failed"))?,
-                            _ => {},
+                                    if calls.is_empty() { FinishReason::Stop } else { FinishReason::ToolCalls }
+                                },
+                                Some("response.incomplete") if event["response"]["incomplete_details"]["reason"] == "max_output_tokens" => FinishReason::Length,
+                                _ => Err(ProxyError::new(ErrorKind::Upstream, "OpenAI generation failed or incomplete"))?,
+                            };
+                            yield ProviderEvent::Finished(finish);
+                            terminated = true;
+                            break 'stream;
                         }
-                    } else if let Some(value) = line.strip_prefix(b"data:") {
-                        let value = value.strip_prefix(b" ").unwrap_or(value);
-                        if !data.is_empty() { data.push(b'\n'); }
-                        data.extend_from_slice(value);
+                        Some("error") => Err(ProxyError::new(ErrorKind::Upstream, "OpenAI generation failed"))?,
+                        _ => {},
                     }
-                    line.clear();
+                } else if let Some(value) = line.strip_prefix(b"data:") {
+                    let value = value.strip_prefix(b" ").unwrap_or(value);
+                    if !data.is_empty() { data.push(b'\n'); }
+                    data.extend_from_slice(value);
                 }
+                line.clear();
             }
-            if !terminated { Err(ProxyError::new(ErrorKind::Upstream, "OpenAI stream ended without a terminal event"))?; }
-        }))
-    }
+        }
+        if !terminated { Err(ProxyError::new(ErrorKind::Upstream, "OpenAI stream ended without a terminal event"))?; }
+    })
 }
 
 struct FunctionState {

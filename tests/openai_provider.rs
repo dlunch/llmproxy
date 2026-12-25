@@ -51,7 +51,7 @@ impl Fixture {
             .await
             .unwrap();
         let id = store
-            .register_provider(account, ProviderKind::OpenAi, "OpenAI", true)
+            .register_provider(account, ProviderKind::OpenAi, "OpenAI", true, None, None)
             .await
             .unwrap()
             .id;

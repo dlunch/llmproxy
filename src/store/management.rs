@@ -6,7 +6,7 @@ use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use super::PgStore;
-use crate::core::{ErrorKind, ProviderKind, ProxyError, RoutingStrategy};
+use crate::core::{ErrorKind, ProviderKind, ProxyError, RoutingStrategy, UpstreamApi};
 
 #[derive(Serialize, sqlx::FromRow)]
 pub struct ManagedAccount {
@@ -36,6 +36,10 @@ pub struct ManagedApiToken {
 pub struct ManagedProvider {
     pub id: String,
     pub kind: ProviderKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api: Option<UpstreamApi>,
     pub label: String,
     pub enabled: bool,
     pub authenticated: bool,
@@ -287,7 +291,7 @@ impl PgStore {
         &self,
         account_id: Uuid,
     ) -> Result<Vec<ManagedProvider>, ProxyError> {
-        Ok(sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) AS authenticated,p.rejected_login_generation IS NOT DISTINCT FROM p.login_generation AS credentials_rejected FROM provider_instances p WHERE p.account_id=$1 AND p.kind IS NOT NULL ORDER BY p.label,p.id")
+        Ok(sqlx::query_as("SELECT p.id,p.kind,p.base_url,p.api,p.label,p.enabled,EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) AS authenticated,p.rejected_login_generation IS NOT DISTINCT FROM p.login_generation AS credentials_rejected FROM provider_instances p WHERE p.account_id=$1 AND p.kind IS NOT NULL ORDER BY p.label,p.id")
             .bind(account_id).fetch_all(&self.pool).await?)
     }
 
@@ -296,7 +300,7 @@ impl PgStore {
         account_id: Uuid,
         id: &str,
     ) -> Result<ManagedProvider, ProxyError> {
-        sqlx::query_as("SELECT p.id,p.kind,p.label,p.enabled,EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) AS authenticated,p.rejected_login_generation IS NOT DISTINCT FROM p.login_generation AS credentials_rejected FROM provider_instances p WHERE p.id=$1 AND p.account_id=$2 AND p.kind IS NOT NULL")
+        sqlx::query_as("SELECT p.id,p.kind,p.base_url,p.api,p.label,p.enabled,EXISTS(SELECT 1 FROM provider_credentials c WHERE c.provider_id=p.id) AS authenticated,p.rejected_login_generation IS NOT DISTINCT FROM p.login_generation AS credentials_rejected FROM provider_instances p WHERE p.id=$1 AND p.account_id=$2 AND p.kind IS NOT NULL")
             .bind(id).bind(account_id).fetch_optional(&self.pool).await?
             .ok_or_else(|| ProxyError::new(ErrorKind::NotFound, "Provider not found"))
     }
@@ -307,9 +311,12 @@ impl PgStore {
         kind: ProviderKind,
         label: &str,
         enabled: bool,
+        base_url: Option<&str>,
+        api: Option<UpstreamApi>,
     ) -> Result<ManagedProvider, ProxyError> {
-        Ok(sqlx::query_as("INSERT INTO provider_instances(id,account_id,kind,label,enabled) VALUES ($1,$2,$3,$4,$5) RETURNING id,kind,label,enabled,false AS authenticated,false AS credentials_rejected")
+        Ok(sqlx::query_as("INSERT INTO provider_instances(id,account_id,kind,label,enabled,base_url,api) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id,kind,base_url,api,label,enabled,false AS authenticated,false AS credentials_rejected")
             .bind(Uuid::new_v4().to_string()).bind(account_id).bind(kind).bind(label).bind(enabled)
+            .bind(base_url).bind(api)
             .fetch_one(&self.pool).await?)
     }
 
@@ -319,9 +326,13 @@ impl PgStore {
         id: &str,
         label: Option<&str>,
         enabled: Option<bool>,
+        base_url: Option<&str>,
+        api: Option<UpstreamApi>,
     ) -> Result<ManagedProvider, ProxyError> {
-        let result = sqlx::query("UPDATE provider_instances SET label=COALESCE($3,label),enabled=COALESCE($4,enabled) WHERE id=$1 AND account_id=$2 AND kind IS NOT NULL")
-            .bind(id).bind(account_id).bind(label).bind(enabled).execute(&self.pool).await?;
+        // A rejection by the previous host says nothing about the key at a new one.
+        let result = sqlx::query("UPDATE provider_instances SET label=COALESCE($3,label),enabled=COALESCE($4,enabled),base_url=COALESCE($5,base_url),api=COALESCE($6,api),rejected_login_generation=CASE WHEN $5<>base_url THEN NULL ELSE rejected_login_generation END WHERE id=$1 AND account_id=$2 AND kind IS NOT NULL")
+            .bind(id).bind(account_id).bind(label).bind(enabled)
+            .bind(base_url).bind(api).execute(&self.pool).await?;
         if result.rows_affected() == 0 {
             return Err(ProxyError::new(ErrorKind::NotFound, "Provider not found"));
         }

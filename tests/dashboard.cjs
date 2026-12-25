@@ -71,8 +71,9 @@ const { chromium } = require("playwright");
 
     await page.locator('nav [data-view="providers"]').click();
     const providers = [];
-    for (const [kind, label] of [["codex", "Personal Codex"], ["claude", "Personal Claude"], ["anthropic", "Team Anthropic"], ["openai", "Team OpenAI"]]) {
+    for (const [kind, label] of [["codex", "Personal Codex"], ["claude", "Personal Claude"], ["anthropic", "Team Anthropic"], ["openai", "Team OpenAI"], ["openai_compatible", "OpenRouter"]]) {
       await page.locator("#provider-kind").selectOption(kind);
+      if (kind === "openai_compatible") await page.locator('#provider-form [name="base_url"]').fill("https://openrouter.ai/api/v1");
       await page.locator("#provider-label").fill(label);
       const response = page.waitForResponse((response) => response.url() === `${apiUrl}/management/providers` && response.request().method() === "POST");
       await page.locator("#provider-form button[type=submit]").click();
@@ -91,6 +92,15 @@ const { chromium } = require("playwright");
     const enabled = page.waitForResponse((response) => response.url().endsWith(`/providers/${providers[0].id}`) && response.request().method() === "PATCH");
     await codex.locator('button[type="submit"]').click();
     assert.equal((await (await enabled).json()).enabled, true);
+
+    const compatible = page.locator(`.provider-card[data-provider-id="${providers[4].id}"]`);
+    assert.equal(await compatible.locator('[name="base_url"]').inputValue(), "https://openrouter.ai/api/v1");
+    await compatible.locator('[name="api"]').selectOption("responses");
+    await compatible.locator('button[type="submit"]').first().click();
+    await compatible.getByText("Provider settings saved.").waitFor();
+    saved = await (await context.request.get(`${apiUrl}/management/providers/${providers[4].id}`)).json();
+    assert.equal(saved.api, "responses");
+    if (screenshots) await page.screenshot({ path: `${screenshots}/providers.png`, fullPage: true });
 
     // UI protocol fixtures never contact a subscription provider.
     let polls = 0;

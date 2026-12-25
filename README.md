@@ -7,6 +7,7 @@ A Rust LLM proxy for subscriptions and API keys with separate API, gateway, and 
 - Codex OAuth and HTTP inference directly, without invoking Codex CLI.
 - Claude through the official [Claude Code](https://code.claude.com/docs/en/overview) executable using `claude -p`.
 - The OpenAI Responses API and Anthropic Messages API directly over HTTP with stored API keys.
+- OpenRouter and other OpenAI-compatible APIs through Chat Completions or Responses at a configurable base URL.
 - Client-defined function calls/results and native web search where the provider supports them.
 - Accounts support multiple API tokens. PostgreSQL records request metadata and token usage per account.
 - Email/password management login, signup codes, provider login, routing configuration, and per-token metrics.
@@ -107,8 +108,8 @@ Authenticated endpoints are scoped to the signed-in account. Prefix each path be
 | `GET /api-tokens/{id}/metrics` | Request outcomes, usage, and execution latency for that token |
 | `GET /usage?granularity={day,hour}&time_zone={IANA zone}[&token_id={id}][&provider_id={id}][&upstream_model={name}]` | Usage per local day for the last 30 days or per local hour for the last 48 hours, for the account, optionally narrowed to one of its tokens, a provider, or an upstream model |
 | `GET /providers`, `POST /providers` | List providers; register `{"kind":"codex","label":"Main"}` |
-| `GET /providers/{id}`, `PATCH /providers/{id}` | Read provider; update `label` or `enabled` |
-| `PUT /providers/{id}/api-key` | Store or replace an `anthropic` or `openai` provider's key with `{"api_key":"..."}` |
+| `GET /providers/{id}`, `PATCH /providers/{id}` | Read provider; update `label`, `enabled`, or an `openai_compatible` provider's `base_url` and `api` |
+| `PUT /providers/{id}/api-key` | Store or replace an `anthropic`, `openai`, or `openai_compatible` provider's key with `{"api_key":"..."}` |
 | `GET /routing`, `PUT /routing` | Read or atomically replace routing strategy and all model routes |
 
 API-token creation returns the plaintext `token` once. Store it securely; subsequent reads return only metadata. Multiple tokens can belong to one account, and revocation preserves request history and metrics. Token metrics sum reported input, cached input, and output tokens and known `cost_usd`, expose `missing_usage_requests`, and include cancelled or failed requests with usage. The usage series buckets requests by start time in the given time zone, ends at the current bucket, and includes empty buckets; each bucket carries `start`, `request_count`, and the same token and cost sums as token metrics. `mean_execution_latency_ms` averages the persisted request interval; it excludes client authentication and routing, unlike the end-to-end Prometheus request histogram.
@@ -117,9 +118,9 @@ For inference, send `Authorization: Bearer <token>` with every request. Missing,
 
 ## Provider setup
 
-Register a provider through `POST /management/providers` with `kind` set to `codex`, `claude`, `anthropic`, or `openai`, a `label`, and optional `enabled` (default `true`). Keep the returned `id` for login and routing. An account can own multiple instances of each kind. Provider metadata never includes credentials or API keys; `authenticated` reports whether credentials have been saved, not whether the upstream subscription or key remains valid.
+Register a provider through `POST /management/providers` with `kind` set to `codex`, `claude`, `anthropic`, `openai`, or `openai_compatible`, a `label`, and optional `enabled` (default `true`). Keep the returned `id` for login and routing. An account can own multiple instances of each kind. Provider metadata never includes credentials or API keys; `authenticated` reports whether credentials have been saved, not whether the upstream subscription or key remains valid.
 
-For `anthropic` and `openai`, save the key with `PUT /management/providers/{id}/api-key`. After trimming surrounding whitespace, the key must contain 1 to 1024 printable ASCII characters with no spaces. Saving again replaces it. The key is stored in PostgreSQL, never returned, and not checked upstream until inference uses it.
+For `anthropic`, `openai`, and `openai_compatible`, save the key with `PUT /management/providers/{id}/api-key`. After trimming surrounding whitespace, the key must contain 1 to 1024 printable ASCII characters with no spaces. Saving again replaces it. The key is stored in PostgreSQL, never returned, and not checked upstream until inference uses it.
 
 For `codex` and `claude`, start login with `POST /management/providers/{id}/logins`. The response includes the login `id`, `authorization_url`, expiry, and Codex's `user_code`. Open the URL and complete the provider's authorization steps. Submit completion to `POST /management/providers/{id}/logins/{login_id}/complete`:
 
@@ -162,6 +163,20 @@ Image generation uses `https://chatgpt.com/backend-api/codex/images/generations`
 
 The proxy sends Chat Completions and Responses requests to `https://api.openai.com/v1/responses` with the saved key as a bearer token. It requests a stream with `store: false` and supports web search and hosted Code Interpreter (`{"type":"code_interpreter","container":{"type":"auto"}}`) on models that offer them. For image generation and edits, use the JSON formats above with an OpenAI provider and a GPT Image model. The proxy calls `/v1/images/generations` or `/v1/images/edits` on the same API host.
 
+### OpenAI-compatible APIs
+
+Register OpenRouter, or any other server with an OpenAI-style API, with its base URL and the protocol to use:
+
+```json
+{"kind": "openai_compatible", "label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "api": "chat_completions"}
+```
+
+`api` is `chat_completions` or `responses`; the proxy appends `/chat/completions` or `/responses` to `base_url`. It is independent of the protocol your client uses, because the proxy converts messages, function calls, and streams between the two. The base URL can be plain HTTP or a private address, so any account holder can make the proxy send requests to hosts it can reach. Save an API key even if the server ignores it; any placeholder works.
+
+With `chat_completions`, developer messages are sent as system messages, output limits as `max_tokens`, and native search as `web_search_options: {}`; hosted Code Interpreter is ignored. On OpenRouter, an upstream model name such as `openai/gpt-5.4:online` enables search for every request on that route. Reasoning output is not forwarded, and image generation is unsupported. The proxy records the `cost` OpenRouter reports as `cost_usd`.
+
+HTTP 402 and 429 reroute the request to another provider. HTTP 403 fails only that request, because OpenRouter uses it for moderation; this also covers OpenRouter key spending limits, which therefore do not reroute.
+
 ### Claude
 
 The container includes the official executable at `/usr/local/bin/claude`. For a host installation, follow the [official setup instructions](https://code.claude.com/docs/en/setup) and set `claude_executable` in `config.toml` to its absolute path. The management login flow stores the subscription credentials and account metadata needed by the executable.
@@ -203,7 +218,7 @@ For client functions, use standard Chat Completions function tools and `assistan
 
 Inference ignores unknown fields, unsupported options, and unrecognized tool types. Malformed requests, undefined function choices, and conversations that cannot be represented return HTTP 400. The proxy serves one result regardless of `n`, ignores `store`, and prefers `max_completion_tokens` over `max_tokens`. Unknown tool choices and `required` without tools fall back to `auto`.
 
-Codex, the OpenAI API, and the Anthropic API support forced function selection and strict schemas. Claude Code treats forced choices as automatic and ignores `strict`. The OpenAI and Anthropic APIs forward output limits. Only the Anthropic API forwards stop sequences. Only the OpenAI API forwards `temperature` and `top_p`, which some models may reject. Streaming failures never become successful terminal events; length-limited Responses use `response.incomplete`.
+Codex, the OpenAI API, OpenAI-compatible APIs, and the Anthropic API support forced function selection and strict schemas. Claude Code treats forced choices as automatic and ignores `strict`. The OpenAI, OpenAI-compatible, and Anthropic APIs forward output limits. Only the Anthropic API and the `chat_completions` protocol forward stop sequences. Only the OpenAI and OpenAI-compatible APIs forward `temperature` and `top_p`, which some models may reject. Streaming failures never become successful terminal events; length-limited Responses use `response.incomplete`.
 
 Opaque reasoning items are not retained across requests. Function-call transport is covered by local fixtures, but equivalent reasoning context and live continuation across all Codex models have not been established.
 
@@ -211,11 +226,11 @@ Opaque reasoning items are not retained across requests. Function-call transport
 
 The proxy enables prompt caching only through these client fields:
 
-- Top-level `cache_control` (for example `{"type":"ephemeral"}`) on either protocol. The Anthropic API receives it verbatim as its top-level `cache_control` (automatic caching).
-- `cache_control` on an individual content part, as in OpenRouter and LiteLLM, for example `{"type":"text","text":"...","cache_control":{"type":"ephemeral"}}`; in Responses, the same field on `input_text`, `input_image`, or `output_text` parts. The Anthropic API receives it on the corresponding content block. A marker on any part of a `tool` message or `function_call_output` is placed on the enclosing `tool_result` block. When any system or developer part carries a marker, `system` is sent as one text block per part instead of a single string joined with blank lines.
-- `prompt_cache_key` on either protocol. Codex and the OpenAI API receive it verbatim.
+- Top-level `cache_control` (for example `{"type":"ephemeral"}`) on either protocol. The Anthropic API receives it verbatim as its top-level `cache_control` (automatic caching), and OpenAI-compatible APIs receive it unchanged.
+- `cache_control` on an individual content part, as in OpenRouter and LiteLLM, for example `{"type":"text","text":"...","cache_control":{"type":"ephemeral"}}`; in Responses, the same field on `input_text`, `input_image`, or `output_text` parts. The Anthropic API receives it on the corresponding content block, and `chat_completions` upstreams on the corresponding content part. A marker on any part of a `tool` message or `function_call_output` is placed on the enclosing `tool_result` block. When any system or developer part carries a marker, `system` is sent as one text block per part instead of a single string joined with blank lines.
+- `prompt_cache_key` on either protocol. Codex, the OpenAI API, and OpenAI-compatible APIs receive it verbatim.
 
-Each provider ignores the fields it has no equivalent for: Codex and the OpenAI API ignore `cache_control`, the Anthropic API ignores `prompt_cache_key`, and Claude Code ignores both because the CLI places its own cache breakpoints. The proxy forwards `cache_control` values without validating them; the Anthropic API reports invalid values as `invalid_request`.
+Each provider ignores the fields it has no equivalent for: Codex and the OpenAI API ignore `cache_control`, `responses` upstreams ignore it on content parts, the Anthropic API ignores `prompt_cache_key`, and Claude Code ignores both because the CLI places its own cache breakpoints. The proxy forwards `cache_control` values without validating them; the Anthropic API reports invalid values as `invalid_request`.
 
 ## Routing and extension points
 

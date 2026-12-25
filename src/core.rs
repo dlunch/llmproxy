@@ -24,6 +24,18 @@ pub enum ProviderKind {
     Claude,
     Anthropic,
     OpenAi,
+    #[serde(rename = "openai_compatible")]
+    #[sqlx(rename = "openai_compatible")]
+    OpenAiCompatible,
+}
+
+/// The protocol an OpenAI-compatible upstream serves.
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum UpstreamApi {
+    ChatCompletions,
+    Responses,
 }
 
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize, sqlx::Type)]

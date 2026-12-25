@@ -1076,6 +1076,88 @@ async fn provider_configuration_atomic_routing_and_per_token_history() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL pointing to disposable PostgreSQL"]
+async fn compatible_providers_store_a_validated_endpoint() {
+    let fixture = Fixture::new().await;
+    fixture
+        .signup("compatible@example.com", &fixture.code().await)
+        .await;
+    let cookie = fixture.login("compatible@example.com").await;
+    let create = async |body: Value| {
+        fixture
+            .request(Method::POST, "/management/providers", Some(&cookie), body)
+            .await
+    };
+    for body in [
+        json!({"kind":"openai_compatible","label":"x"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"https://example.com/v1"}),
+        json!({"kind":"openai","label":"x","base_url":"https://example.com/v1","api":"responses"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"ftp://example.com","api":"responses"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"https://u:p@example.com","api":"responses"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"https://example.com?a=b","api":"responses"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"https://example.com","api":"grpc"}),
+    ] {
+        let (status, _, response) = create(body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {response}");
+    }
+    let (status, _, provider) = create(json!({"kind":"openai_compatible","label":"Router","base_url":" https://example.com/v1/ ","api":"chat_completions"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{provider}");
+    assert_eq!(provider["base_url"], "https://example.com/v1");
+    let id = provider["id"].as_str().unwrap();
+    let path = format!("/management/providers/{id}");
+    let (status, _, _) = fixture
+        .request(
+            Method::PUT,
+            &format!("{path}/api-key"),
+            Some(&cookie),
+            json!({"api_key":"sk-router"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query(
+        "UPDATE provider_instances SET rejected_login_generation=login_generation WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    for (patch, base_url, api, rejected) in [
+        (
+            json!({"api":"responses"}),
+            "https://example.com/v1",
+            "responses",
+            true,
+        ),
+        (
+            json!({"base_url":"http://localhost:8000/v1"}),
+            "http://localhost:8000/v1",
+            "responses",
+            false,
+        ),
+    ] {
+        let (status, _, provider) = fixture
+            .request(Method::PATCH, &path, Some(&cookie), patch)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{provider}");
+        assert_eq!(
+            provider,
+            json!({"id":id,"kind":"openai_compatible","base_url":base_url,"api":api,"label":"Router","enabled":true,"authenticated":true,"credentials_rejected":rejected})
+        );
+    }
+    let (_, _, codex) = create(json!({"kind":"codex","label":"Codex"})).await;
+    let (status, _, _) = fixture
+        .request(
+            Method::PATCH,
+            &format!("/management/providers/{}", codex["id"].as_str().unwrap()),
+            Some(&cookie),
+            json!({"api":"responses"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to disposable PostgreSQL"]
 async fn api_keys_are_write_only_and_kind_specific() {
     let fixture = Fixture::new().await;
     fixture

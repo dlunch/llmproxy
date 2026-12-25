@@ -23,7 +23,7 @@ use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use crate::{
-    core::{ErrorKind, ProviderKind, ProxyError},
+    core::{ErrorKind, ProviderKind, ProxyError, UpstreamApi},
     store::{
         PgStore,
         management::{
@@ -122,6 +122,8 @@ struct ProviderRequest {
     kind: ProviderKind,
     label: String,
     enabled: Option<bool>,
+    base_url: Option<String>,
+    api: Option<UpstreamApi>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +131,8 @@ struct ProviderRequest {
 struct ProviderPatch {
     label: Option<String>,
     enabled: Option<bool>,
+    base_url: Option<String>,
+    api: Option<UpstreamApi>,
 }
 
 #[derive(Deserialize)]
@@ -150,6 +154,26 @@ fn label(value: &str) -> Result<&str, ProxyError> {
         return Err(ProxyError::new(
             ErrorKind::InvalidRequest,
             "Label must contain 1 to 256 bytes",
+        ));
+    }
+    Ok(value)
+}
+
+/// Private hosts and plain HTTP are allowed so that self-hosted model servers can be used.
+fn base_url(value: &str) -> Result<&str, ProxyError> {
+    let value = value.trim().trim_end_matches('/');
+    let valid = value.len() <= 2048
+        && reqwest::Url::parse(value).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
+    if !valid {
+        return Err(ProxyError::new(
+            ErrorKind::InvalidRequest,
+            "Base URL must be an HTTP or HTTPS URL without credentials, a query, or a fragment",
         ));
     }
     Ok(value)
@@ -274,6 +298,13 @@ async fn register_provider(
     body: Result<Json<ProviderRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ManagedProvider>), ProxyError> {
     let body = read_json(body)?;
+    let compatible = matches!(body.kind, ProviderKind::OpenAiCompatible);
+    if body.base_url.is_some() != compatible || body.api.is_some() != compatible {
+        return Err(ProxyError::new(
+            ErrorKind::InvalidRequest,
+            "OpenAI-compatible providers, and only those, require base_url and api",
+        ));
+    }
     Ok((
         StatusCode::CREATED,
         Json(
@@ -284,6 +315,8 @@ async fn register_provider(
                     body.kind,
                     label(&body.label)?,
                     body.enabled.unwrap_or(true),
+                    body.base_url.as_deref().map(base_url).transpose()?,
+                    body.api,
                 )
                 .await?,
         ),
@@ -297,17 +330,30 @@ async fn update_provider(
     body: Result<Json<ProviderPatch>, JsonRejection>,
 ) -> Result<Json<ManagedProvider>, ProxyError> {
     let body = read_json(body)?;
-    if body.label.is_none() && body.enabled.is_none() {
+    let endpoint_changed = body.base_url.is_some() || body.api.is_some();
+    if body.label.is_none() && body.enabled.is_none() && !endpoint_changed {
         return Err(ProxyError::new(
             ErrorKind::InvalidRequest,
             "Provider patch is empty",
         ));
     }
     let label = body.label.as_deref().map(label).transpose()?;
+    let base_url = body.base_url.as_deref().map(base_url).transpose()?;
+    if endpoint_changed
+        && !matches!(
+            state.store.owned_provider(account_id, &id).await?.kind,
+            ProviderKind::OpenAiCompatible
+        )
+    {
+        return Err(ProxyError::new(
+            ErrorKind::InvalidRequest,
+            "This provider has a fixed endpoint",
+        ));
+    }
     Ok(Json(
         state
             .store
-            .update_provider(account_id, &id, label, body.enabled)
+            .update_provider(account_id, &id, label, body.enabled, base_url, body.api)
             .await?,
     ))
 }
@@ -333,7 +379,7 @@ async fn save_api_key(
     let provider = state.store.owned_provider(account_id, &id).await?;
     if !matches!(
         provider.kind,
-        ProviderKind::Anthropic | ProviderKind::OpenAi
+        ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::OpenAiCompatible
     ) {
         return Err(ProxyError::new(
             ErrorKind::InvalidRequest,

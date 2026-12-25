@@ -13,6 +13,7 @@ use llmproxy::{
         codex::CodexAuth,
         maintain_credentials,
         openai::{OpenAiAuth, OpenAiProvider},
+        openai_compatible::OpenAiCompatibleProvider,
     },
     store::PgStore,
 };
@@ -97,6 +98,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 client.clone(),
                 OpenAiAuth::ApiKey,
                 "https://api.openai.com/v1",
+                metrics.clone(),
+            )) as Arc<dyn Provider>,
+        ),
+        (
+            ProviderKind::OpenAiCompatible,
+            Arc::new(OpenAiCompatibleProvider::new(
+                store.clone(),
+                client.clone(),
                 metrics.clone(),
             )) as Arc<dyn Provider>,
         ),

@@ -1016,6 +1016,7 @@ button:active:not(:disabled),.button:active {
 
 .inline-form {
   display: flex;
+  flex-wrap: wrap;
   gap: 16px;
   align-items: flex-end;
 }
@@ -1202,6 +1203,17 @@ tbody tr:last-child td {
   gap: 9px;
   font-size: 12px;
   font-weight: 400;
+}
+
+.provider-endpoint {
+  display: grid;
+  grid-template-columns: 2fr 1fr;
+  gap: 16px;
+}
+
+.inline-form>.provider-endpoint {
+  order: 1;
+  flex-basis: 100%;
 }
 
 .provider-actions {
@@ -1585,9 +1597,6 @@ dialog>.muted {
   .provider-grid {
     grid-template-columns: 1fr;
   }
-  .inline-form {
-    flex-wrap: wrap;
-  }
   .inline-form>.grow {
     flex-basis: 55%;
   }
@@ -1731,6 +1740,13 @@ dialog>.muted {
   }
   .inline-form>div:first-child:not(.grow) {
     width: 100%;
+  }
+  .provider-endpoint {
+    grid-template-columns: 1fr;
+    gap: 13px;
+  }
+  .inline-form>.provider-endpoint {
+    order: 0;
   }
   .inline-form>button {
     width: 100%;

@@ -134,7 +134,7 @@ impl OAuthManager {
                 login.expires_at = browser.expires_at;
                 browser.authorization_url
             }
-            ProviderKind::Anthropic | ProviderKind::OpenAi => {
+            ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
                 return Err(ProxyError::new(
                     ErrorKind::InvalidRequest,
                     "This provider uses an API key instead of a login",
@@ -202,7 +202,7 @@ impl OAuthManager {
                     })?;
                 Some(code.to_owned())
             }
-            ProviderKind::Anthropic | ProviderKind::OpenAi => {
+            ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
                 unreachable!("API-key providers never start a login")
             }
         };
@@ -297,7 +297,7 @@ impl OAuthManager {
                 )
                 .await
                 .map(Some),
-            ProviderKind::Anthropic | ProviderKind::OpenAi => {
+            ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
                 unreachable!("API-key providers never start a login")
             }
         };

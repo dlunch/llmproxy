@@ -6,7 +6,8 @@ pub mod management;
 pub(crate) mod oauth;
 
 use crate::core::{
-    AccountUsage, ErrorKind, Principal, ProviderKind, ProxyError, Route, RoutingContext, Usage,
+    AccountUsage, ErrorKind, Principal, ProviderKind, ProxyError, Route, RoutingContext,
+    UpstreamApi, Usage,
 };
 
 #[derive(Clone)]
@@ -27,12 +28,20 @@ pub struct ProviderCredentials {
     pub login_generation: i64,
 }
 
+#[derive(sqlx::FromRow)]
+pub struct CompatibleEndpoint {
+    pub base_url: String,
+    pub api: UpstreamApi,
+    pub api_key: String,
+}
+
 fn missing_credentials(kind: ProviderKind) -> ProxyError {
     let message = match kind {
         ProviderKind::Codex => "Codex credentials unavailable",
         ProviderKind::Claude => "Claude subscription credentials are not configured",
         ProviderKind::Anthropic => "Anthropic API key is not configured",
         ProviderKind::OpenAi => "OpenAI API key is not configured",
+        ProviderKind::OpenAiCompatible => "OpenAI-compatible API key is not configured",
     };
     ProxyError::new(ErrorKind::UpstreamAuth, message)
 }
@@ -236,6 +245,15 @@ impl PgStore {
         sqlx::query_as("SELECT c.*,p.login_generation FROM provider_credentials c JOIN provider_instances p ON p.id=c.provider_id WHERE c.provider_id=$1 AND p.kind=$2")
             .bind(provider_id).bind(kind).fetch_optional(&self.pool).await?
             .ok_or_else(|| missing_credentials(kind))
+    }
+
+    pub async fn compatible_endpoint(
+        &self,
+        provider_id: &str,
+    ) -> Result<CompatibleEndpoint, ProxyError> {
+        sqlx::query_as("SELECT p.base_url,p.api,c.access_token AS api_key FROM provider_credentials c JOIN provider_instances p ON p.id=c.provider_id WHERE p.id=$1 AND p.kind=$2")
+            .bind(provider_id).bind(ProviderKind::OpenAiCompatible).fetch_optional(&self.pool).await?
+            .ok_or_else(|| missing_credentials(ProviderKind::OpenAiCompatible))
     }
 
     pub async fn lock_credentials(
