@@ -63,6 +63,7 @@ function explain(error) {
     "This provider does not accept an API key": "This provider signs in with a subscription account instead of an API key.",
     "Base URL must be an HTTP or HTTPS URL without credentials, a query, or a fragment": "Enter an HTTP or HTTPS base URL without credentials, a query, or a fragment.",
     "Base URL must not point to a private or local network": "Enter a public address. Private and local network addresses are not allowed.",
+    "API-key providers, and only those, require api_key": "Enter an API key for this provider type.",
     "This provider uses an API key instead of a login": "This provider uses an API key. Save the key on its card.",
   };
   return messages[error.message] || error.message || "The request could not be completed. Please try again.";
@@ -152,6 +153,7 @@ function showAuth(message = "") {
     delete form.dataset.busy;
     for (const control of form.elements) control.disabled = false;
   }
+  document.getElementById("provider-kind").dispatchEvent(new Event("change"));
   for (const id of ["token-list", "provider-list", "route-list", "overview-tokens", "metrics-content", "metrics-token", "usage-chart", "usage-table"]) document.getElementById(id).replaceChildren();
   for (const id of ["sidebar-label", "sidebar-email", "account-avatar", "account-created"]) document.getElementById(id).textContent = "";
   document.getElementById("account-email").value = "";
@@ -317,7 +319,7 @@ function renderOverview() {
     document.getElementById(id).textContent = total === null ? "—" : field === "cost_usd" ? usd(total) : numbers.format(total);
   }
   document.getElementById("summary-providers").textContent = state.providers ? numbers.format(state.providers.filter((provider) => provider.authenticated && !provider.credentials_rejected).length) : "—";
-  document.getElementById("setup-providers").textContent = state.providers?.length ? `Providers connected and enabled: ${state.providers.filter((provider) => provider.authenticated && !provider.credentials_rejected && provider.enabled).length} of ${state.providers.length}.` : "Add a provider, then sign in or save its API key.";
+  document.getElementById("setup-providers").textContent = state.providers?.length ? `Providers connected and enabled: ${state.providers.filter((provider) => provider.authenticated && !provider.credentials_rejected && provider.enabled).length} of ${state.providers.length}.` : "Add a provider with an API key, or add one and sign in.";
   const rejected = (state.providers || []).filter((provider) => provider.credentials_rejected).map((provider) => provider.label);
   showMessage("credentials-message", rejected.length ? `Saved credentials were rejected. Sign in again or replace the API key for: ${rejected.join(", ")}.` : "", true);
   document.getElementById("setup-routes").textContent = state.routing?.routes.length ? `Saved routes: ${state.routing.routes.length}.` : "Map a model name to a provider.";
@@ -533,7 +535,7 @@ function renderTokenMetrics() {
 function renderProviders() {
   if (!state.providers) return;
   const list = document.getElementById("provider-list");
-  if (!state.providers.length) { empty(list, "No providers connected.", "Add a provider, then sign in or save its API key."); return; }
+  if (!state.providers.length) { empty(list, "No providers connected.", "Add a provider with an API key, or add one and sign in."); return; }
   const existing = new Map([...list.querySelectorAll(".provider-card")].map((card) => [card.dataset.providerId, card]));
   const cards = [];
   for (const provider of state.providers) {
@@ -645,11 +647,11 @@ function endpointFields(id) {
   });
 }
 
-function apiKeyForm(providerId) {
-  const form = element("form", "api-key-form");
+function apiKeyField(id) {
+  const field = element("div");
   const label = element("label", "", "API key");
   const input = element("input");
-  input.id = `provider-api-key-${providerId}`;
+  input.id = `provider-api-key-${id}`;
   input.name = "api_key";
   input.type = "password";
   input.maxLength = 1024;
@@ -657,6 +659,13 @@ function apiKeyForm(providerId) {
   input.autocomplete = "off";
   input.spellcheck = false;
   label.htmlFor = input.id;
+  field.append(label, input);
+  return field;
+}
+
+function apiKeyForm(providerId) {
+  const form = element("form", "api-key-form");
+  const field = apiKeyField(providerId);
   const actions = element("div", "provider-actions");
   const save = element("button", "secondary");
   save.type = "submit";
@@ -666,12 +675,12 @@ function apiKeyForm(providerId) {
   message.id = `provider-key-message-${providerId}`;
   message.setAttribute("role", "status");
   message.hidden = true;
-  form.append(label, input, actions, message);
+  form.append(field, actions, message);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     submit(form, message.id, async (data) => {
       const updated = await api(`/providers/${encodeURIComponent(providerId)}/api-key`, { method: "PUT", body: { api_key: data.get("api_key") } });
-      input.value = "";
+      form.reset();
       state.providerVersion += 1;
       state.providers = state.providers.map((item) => item.id === updated.id ? updated : item);
       renderProviders();
@@ -923,11 +932,14 @@ document.getElementById("copy-token").addEventListener("click", async () => {
 });
 
 document.getElementById("provider-kind").addEventListener("change", (event) => {
-  const endpoint = document.getElementById("provider-endpoint");
-  const compatible = event.target.value === "openai_compatible";
+  const connection = document.getElementById("provider-connection");
+  const kind = event.target.value;
   // Created on demand because a hidden required field would block submission.
-  endpoint.replaceChildren(...(compatible ? endpointFields("new") : []));
-  endpoint.hidden = !compatible;
+  connection.replaceChildren(
+    ...(kind === "openai_compatible" ? endpointFields("new") : []),
+    ...(apiKeyKinds.has(kind) ? [apiKeyField("new")] : []),
+  );
+  connection.hidden = !apiKeyKinds.has(kind);
 });
 document.getElementById("provider-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -937,10 +949,12 @@ document.getElementById("provider-form").addEventListener("submit", (event) => {
     state.providerVersion += 1;
     state.providers.push(provider);
     document.getElementById("provider-label").value = "";
+    const key = document.getElementById("provider-api-key-new");
+    if (key) key.value = "";
     renderProviders();
     updateRouteProviders();
     renderOverview();
-    showMessage("provider-message", apiKeyKinds.has(provider.kind) ? "Provider added. Save its API key to connect it." : "Provider added. Sign in to connect your subscription account.");
+    showMessage("provider-message", apiKeyKinds.has(provider.kind) ? "Provider added. Its API key cannot be viewed again." : "Provider added. Sign in to connect your subscription account.");
   });
 });
 

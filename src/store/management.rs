@@ -311,12 +311,13 @@ impl PgStore {
         kind: ProviderKind,
         label: &str,
         enabled: bool,
-        base_url: Option<&str>,
-        api: Option<UpstreamApi>,
+        endpoint: Option<(&str, UpstreamApi)>,
+        api_key: Option<&str>,
     ) -> Result<ManagedProvider, ProxyError> {
-        Ok(sqlx::query_as("INSERT INTO provider_instances(id,account_id,kind,label,enabled,base_url,api) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id,kind,base_url,api,label,enabled,false AS authenticated,false AS credentials_rejected")
+        let (base_url, api) = endpoint.unzip();
+        Ok(sqlx::query_as("WITH provider AS (INSERT INTO provider_instances(id,account_id,kind,label,enabled,base_url,api) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id,kind,base_url,api,label,enabled),credential AS (INSERT INTO provider_credentials(provider_id,access_token) SELECT id,$8::text FROM provider WHERE $8::text IS NOT NULL) SELECT *,$8::text IS NOT NULL AS authenticated,false AS credentials_rejected FROM provider")
             .bind(Uuid::new_v4().to_string()).bind(account_id).bind(kind).bind(label).bind(enabled)
-            .bind(base_url).bind(api)
+            .bind(base_url).bind(api).bind(api_key)
             .fetch_one(&self.pool).await?)
     }
 

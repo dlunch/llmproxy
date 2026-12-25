@@ -60,13 +60,12 @@ impl Fixture {
                 ProviderKind::OpenAiCompatible,
                 "Compatible",
                 true,
-                Some(&url),
-                Some(api),
+                Some((&url, api)),
+                Some("sk-fixture"),
             )
             .await
             .unwrap()
             .id;
-        store.save_api_key(&id, "sk-fixture").await.unwrap();
         let provider = OpenAiCompatibleProvider::new(
             store,
             reqwest::Client::new(),

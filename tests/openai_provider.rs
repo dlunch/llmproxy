@@ -51,11 +51,17 @@ impl Fixture {
             .await
             .unwrap();
         let id = store
-            .register_provider(account, ProviderKind::OpenAi, "OpenAI", true, None, None)
+            .register_provider(
+                account,
+                ProviderKind::OpenAi,
+                "OpenAI",
+                true,
+                None,
+                Some("sk-fixture"),
+            )
             .await
             .unwrap()
             .id;
-        store.save_api_key(&id, "sk-fixture").await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

@@ -107,9 +107,9 @@ Authenticated endpoints are scoped to the signed-in account. Prefix each path be
 | `DELETE /api-tokens/{id}` | Revoke an inference token |
 | `GET /api-tokens/{id}/metrics` | Request outcomes, usage, and execution latency for that token |
 | `GET /usage?granularity={day,hour}&time_zone={IANA zone}[&token_id={id}][&provider_id={id}][&upstream_model={name}]` | Usage per local day for the last 30 days or per local hour for the last 48 hours, for the account, optionally narrowed to one of its tokens, a provider, or an upstream model |
-| `GET /providers`, `POST /providers` | List providers; register `{"kind":"codex","label":"Main"}` |
+| `GET /providers`, `POST /providers` | List providers; register `{"kind":"codex","label":"Main"}` or `{"kind":"openai","label":"Main","api_key":"..."}` |
 | `GET /providers/{id}`, `PATCH /providers/{id}` | Read provider; update `label`, `enabled`, or an `openai_compatible` provider's `base_url` and `api` |
-| `PUT /providers/{id}/api-key` | Store or replace an `anthropic`, `openai`, or `openai_compatible` provider's key with `{"api_key":"..."}` |
+| `PUT /providers/{id}/api-key` | Replace an `anthropic`, `openai`, or `openai_compatible` provider's key with `{"api_key":"..."}` |
 | `GET /routing`, `PUT /routing` | Read or atomically replace routing strategy and all model routes |
 
 API-token creation returns the plaintext `token` once. Store it securely; subsequent reads return only metadata. Multiple tokens can belong to one account, and revocation preserves request history and metrics. Token metrics sum reported input, cached input, and output tokens and known `cost_usd`, expose `missing_usage_requests`, and include cancelled or failed requests with usage. The usage series buckets requests by start time in the given time zone, ends at the current bucket, and includes empty buckets; each bucket carries `start`, `request_count`, and the same token and cost sums as token metrics. `mean_execution_latency_ms` averages the persisted request interval; it excludes client authentication and routing, unlike the end-to-end Prometheus request histogram.
@@ -120,7 +120,7 @@ For inference, send `Authorization: Bearer <token>` with every request. Missing,
 
 Register a provider through `POST /management/providers` with `kind` set to `codex`, `claude`, `anthropic`, `openai`, or `openai_compatible`, a `label`, and optional `enabled` (default `true`). Keep the returned `id` for login and routing. An account can own multiple instances of each kind. Provider metadata never includes credentials or API keys; `authenticated` reports whether credentials have been saved, not whether the upstream subscription or key remains valid.
 
-For `anthropic`, `openai`, and `openai_compatible`, save the key with `PUT /management/providers/{id}/api-key`. After trimming surrounding whitespace, the key must contain 1 to 1024 printable ASCII characters with no spaces. Saving again replaces it. The key is stored in PostgreSQL, never returned, and not checked upstream until inference uses it.
+For `anthropic`, `openai`, and `openai_compatible`, include the required `api_key` in the registration request. After trimming surrounding whitespace, the key must contain 1 to 1024 printable ASCII characters with no spaces. Replace it with `PUT /management/providers/{id}/api-key`. The key is stored in PostgreSQL, never returned, and not checked upstream until inference uses it.
 
 For `codex` and `claude`, start login with `POST /management/providers/{id}/logins`. The response includes the login `id`, `authorization_url`, expiry, and Codex's `user_code`. Open the URL and complete the provider's authorization steps. Submit completion to `POST /management/providers/{id}/logins/{login_id}/complete`:
 
@@ -168,10 +168,10 @@ The proxy sends Chat Completions and Responses requests to `https://api.openai.c
 Register OpenRouter, or any other server with an OpenAI-style API, with its base URL and the protocol to use:
 
 ```json
-{"kind": "openai_compatible", "label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "api": "chat_completions"}
+{"kind": "openai_compatible", "label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "api": "chat_completions", "api_key": "<key>"}
 ```
 
-`api` is `chat_completions` or `responses`; the proxy appends `/chat/completions` or `/responses` to `base_url`. It is independent of the protocol your client uses, because the proxy converts messages, function calls, and streams between the two. The base URL must be on the public internet: private, loopback, link-local, and other reserved addresses are rejected when the URL is saved and again when its host name is resolved for a request. Save an API key even if the server ignores it; any placeholder works.
+`api` is `chat_completions` or `responses`; the proxy appends `/chat/completions` or `/responses` to `base_url`. It is independent of the protocol your client uses, because the proxy converts messages, function calls, and streams between the two. The base URL must be on the public internet: private, loopback, link-local, and other reserved addresses are rejected when the URL is saved and again when its host name is resolved for a request. `api_key` is required even if the server ignores it; any placeholder works.
 
 With `chat_completions`, developer messages are sent as system messages, output limits as `max_tokens`, and native search as `web_search_options: {}`; hosted Code Interpreter is ignored. On OpenRouter, an upstream model name such as `openai/gpt-5.4:online` enables search for every request on that route. Reasoning output is not forwarded. The proxy records the `cost` OpenRouter reports as `cost_usd`.
 

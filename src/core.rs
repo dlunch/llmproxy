@@ -29,6 +29,15 @@ pub enum ProviderKind {
     OpenAiCompatible,
 }
 
+impl ProviderKind {
+    pub fn uses_api_key(self) -> bool {
+        matches!(
+            self,
+            Self::Anthropic | Self::OpenAi | Self::OpenAiCompatible
+        )
+    }
+}
+
 /// The protocol an OpenAI-compatible upstream serves.
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]

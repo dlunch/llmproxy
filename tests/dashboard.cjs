@@ -74,11 +74,17 @@ const { chromium } = require("playwright");
     for (const [kind, label] of [["codex", "Personal Codex"], ["claude", "Personal Claude"], ["anthropic", "Team Anthropic"], ["openai", "Team OpenAI"], ["openai_compatible", "OpenRouter"]]) {
       await page.locator("#provider-kind").selectOption(kind);
       if (kind === "openai_compatible") await page.locator('#provider-form [name="base_url"]').fill("https://openrouter.ai/api/v1");
+      const newKey = page.locator('#provider-form [name="api_key"]');
+      const usesKey = !["codex", "claude"].includes(kind);
+      assert.equal(await newKey.count(), usesKey ? 1 : 0);
+      if (usesKey) await newKey.fill("sk-browser-initial");
       await page.locator("#provider-label").fill(label);
       const response = page.waitForResponse((response) => response.url() === `${apiUrl}/management/providers` && response.request().method() === "POST");
       await page.locator("#provider-form button[type=submit]").click();
       providers.push(await (await response).json());
       await page.locator(`.provider-card[data-provider-id="${providers.at(-1).id}"]`).waitFor();
+      assert.equal(providers.at(-1).authenticated, usesKey);
+      if (usesKey) assert.equal(await newKey.inputValue(), "");
     }
     const codex = page.locator(`.provider-card[data-provider-id="${providers[0].id}"]`);
     await codex.locator('[name="label"]').fill("Primary Codex");
@@ -140,7 +146,7 @@ const { chromium } = require("playwright");
     for (const provider of providers.slice(2)) {
       const card = page.locator(`.provider-card[data-provider-id="${provider.id}"]`);
       assert.equal(await card.locator('[data-action="login"]').count(), 0);
-      await card.locator(".provider-state").getByText("API key required", { exact: true }).waitFor();
+      await card.locator(".provider-state").getByText("API key saved", { exact: true }).waitFor();
       const apiKey = card.locator('[name="api_key"]');
       assert.equal(await apiKey.getAttribute("type"), "password");
       await apiKey.fill("sk-browser-test");

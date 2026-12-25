@@ -1087,7 +1087,7 @@ async fn compatible_providers_store_a_validated_endpoint() {
             .request(Method::POST, "/management/providers", Some(&cookie), body)
             .await
     };
-    for body in [
+    for mut body in [
         json!({"kind":"openai_compatible","label":"x"}),
         json!({"kind":"openai_compatible","label":"x","base_url":"https://example.com/v1"}),
         json!({"kind":"openai","label":"x","base_url":"https://example.com/v1","api":"responses"}),
@@ -1104,23 +1104,15 @@ async fn compatible_providers_store_a_validated_endpoint() {
         json!({"kind":"openai_compatible","label":"x","base_url":"http://[fd00::1]/v1","api":"responses"}),
         json!({"kind":"openai_compatible","label":"x","base_url":"http://[::ffff:10.0.0.1]/v1","api":"responses"}),
     ] {
+        body["api_key"] = json!("sk-router");
         let (status, _, response) = create(body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {response}");
     }
-    let (status, _, provider) = create(json!({"kind":"openai_compatible","label":"Router","base_url":" https://example.com/v1/ ","api":"chat_completions"})).await;
+    let (status, _, provider) = create(json!({"kind":"openai_compatible","label":"Router","base_url":" https://example.com/v1/ ","api":"chat_completions","api_key":"sk-router"})).await;
     assert_eq!(status, StatusCode::CREATED, "{provider}");
     assert_eq!(provider["base_url"], "https://example.com/v1");
     let id = provider["id"].as_str().unwrap();
     let path = format!("/management/providers/{id}");
-    let (status, _, _) = fixture
-        .request(
-            Method::PUT,
-            &format!("{path}/api-key"),
-            Some(&cookie),
-            json!({"api_key":"sk-router"}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
     sqlx::query(
         "UPDATE provider_instances SET rejected_login_generation=login_generation WHERE id=$1",
     )
@@ -1186,18 +1178,31 @@ async fn api_keys_are_write_only_and_kind_specific() {
     let cookie = fixture.login("keys@example.com").await;
     let foreign_cookie = fixture.login("foreign-keys@example.com").await;
     let mut ids = HashMap::new();
-    for kind in ["anthropic", "openai", "codex"] {
+    for (kind, key) in [
+        ("anthropic", Some(" sk-initial\n")),
+        ("openai", Some(" sk-initial\n")),
+        ("codex", None),
+    ] {
         let (status, _, provider) = fixture
             .request(
                 Method::POST,
                 "/management/providers",
                 Some(&cookie),
-                json!({"kind":kind,"label":kind}),
+                json!({"kind":kind,"label":kind,"api_key":key}),
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{provider}");
-        assert_eq!(provider["authenticated"], false);
-        ids.insert(kind, provider["id"].as_str().unwrap().to_owned());
+        assert_eq!(provider["authenticated"], key.is_some());
+        let id = provider["id"].as_str().unwrap().to_owned();
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT access_token FROM provider_credentials WHERE provider_id=$1",
+        )
+        .bind(&id)
+        .fetch_optional(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored.as_deref(), key.map(str::trim));
+        ids.insert(kind, id);
     }
     for kind in ["anthropic", "openai"] {
         let id = &ids[kind];
@@ -1253,6 +1258,30 @@ async fn api_keys_are_write_only_and_kind_specific() {
     assert!(!providers.to_string().contains("sk-"));
     let key_path = format!("/management/providers/{}/api-key", ids["openai"]);
     for (method, path, cookie, body, status, message) in [
+        (
+            Method::POST,
+            "/management/providers".to_owned(),
+            &cookie,
+            json!({"kind":"openai","label":"x"}),
+            StatusCode::BAD_REQUEST,
+            "API-key providers, and only those, require api_key",
+        ),
+        (
+            Method::POST,
+            "/management/providers".to_owned(),
+            &cookie,
+            json!({"kind":"codex","label":"x","api_key":"sk-wrong-kind"}),
+            StatusCode::BAD_REQUEST,
+            "API-key providers, and only those, require api_key",
+        ),
+        (
+            Method::POST,
+            "/management/providers".to_owned(),
+            &cookie,
+            json!({"kind":"openai","label":"x","api_key":"has space"}),
+            StatusCode::BAD_REQUEST,
+            "API key must contain 1 to 1024 printable ASCII characters",
+        ),
         (
             Method::PUT,
             key_path.clone(),

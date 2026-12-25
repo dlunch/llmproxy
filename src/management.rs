@@ -125,6 +125,7 @@ struct ProviderRequest {
     enabled: Option<bool>,
     base_url: Option<String>,
     api: Option<UpstreamApi>,
+    api_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -320,6 +321,13 @@ async fn register_provider(
             "OpenAI-compatible providers, and only those, require base_url and api",
         ));
     }
+    if body.api_key.is_some() != body.kind.uses_api_key() {
+        return Err(ProxyError::new(
+            ErrorKind::InvalidRequest,
+            "API-key providers, and only those, require api_key",
+        ));
+    }
+    let api_key = body.api_key.as_deref().map(api_key).transpose()?;
     let base_url = match body.base_url.as_deref() {
         Some(value) => Some(base_url(value).await?),
         None => None,
@@ -334,8 +342,8 @@ async fn register_provider(
                     body.kind,
                     label(&body.label)?,
                     body.enabled.unwrap_or(true),
-                    base_url,
-                    body.api,
+                    base_url.zip(body.api),
+                    api_key,
                 )
                 .await?,
         ),
@@ -380,6 +388,19 @@ async fn update_provider(
     ))
 }
 
+fn api_key(value: &str) -> Result<&str, ProxyError> {
+    let value = value.trim();
+    // The key is sent verbatim in an HTTP header.
+    if value.is_empty() || value.len() > 1024 || !value.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(ProxyError::new(
+            ErrorKind::InvalidRequest,
+            "API key must contain 1 to 1024 printable ASCII characters",
+        ));
+    }
+    Ok(value)
+}
+
 async fn save_api_key(
     State(state): State<ManagementState>,
     AccountId(account_id): AccountId,
@@ -387,22 +408,9 @@ async fn save_api_key(
     body: Result<Json<ApiKeyRequest>, JsonRejection>,
 ) -> Result<Json<ManagedProvider>, ProxyError> {
     let body = read_json(body)?;
-    let api_key = body.api_key.trim();
-    // The key is sent verbatim in an HTTP header.
-    if api_key.is_empty()
-        || api_key.len() > 1024
-        || !api_key.bytes().all(|byte| byte.is_ascii_graphic())
-    {
-        return Err(ProxyError::new(
-            ErrorKind::InvalidRequest,
-            "API key must contain 1 to 1024 printable ASCII characters",
-        ));
-    }
+    let api_key = api_key(&body.api_key)?;
     let provider = state.store.owned_provider(account_id, &id).await?;
-    if !matches!(
-        provider.kind,
-        ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::OpenAiCompatible
-    ) {
+    if !provider.kind.uses_api_key() {
         return Err(ProxyError::new(
             ErrorKind::InvalidRequest,
             "This provider does not accept an API key",
