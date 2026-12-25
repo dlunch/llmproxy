@@ -1095,6 +1095,14 @@ async fn compatible_providers_store_a_validated_endpoint() {
         json!({"kind":"openai_compatible","label":"x","base_url":"https://u:p@example.com","api":"responses"}),
         json!({"kind":"openai_compatible","label":"x","base_url":"https://example.com?a=b","api":"responses"}),
         json!({"kind":"openai_compatible","label":"x","base_url":"https://example.com","api":"grpc"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"http://localhost:8000/v1","api":"responses"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"http://2130706433/v1","api":"responses"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"http://192.168.0.1/v1","api":"responses"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"http://100.64.0.1/v1","api":"responses"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"http://169.254.169.254/v1","api":"responses"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"http://[::1]/v1","api":"responses"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"http://[fd00::1]/v1","api":"responses"}),
+        json!({"kind":"openai_compatible","label":"x","base_url":"http://[::ffff:10.0.0.1]/v1","api":"responses"}),
     ] {
         let (status, _, response) = create(body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {response}");
@@ -1128,8 +1136,8 @@ async fn compatible_providers_store_a_validated_endpoint() {
             true,
         ),
         (
-            json!({"base_url":"http://localhost:8000/v1"}),
-            "http://localhost:8000/v1",
+            json!({"base_url":"http://8.8.8.8/v1"}),
+            "http://8.8.8.8/v1",
             "responses",
             false,
         ),
@@ -1150,6 +1158,15 @@ async fn compatible_providers_store_a_validated_endpoint() {
             &format!("/management/providers/{}", codex["id"].as_str().unwrap()),
             Some(&cookie),
             json!({"api":"responses"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = fixture
+        .request(
+            Method::PATCH,
+            &path,
+            Some(&cookie),
+            json!({"base_url":"http://10.0.0.1/v1"}),
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

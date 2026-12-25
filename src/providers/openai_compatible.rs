@@ -14,11 +14,11 @@ use tokio_util::{
 use super::{check_api_response, invalid_request, openai};
 use crate::{
     core::{
-        Content, ContentPart, ErrorKind, EventStream, FinishReason, InferenceRequest, Provider,
-        ProviderEvent, ProxyError, Role, Tool, ToolChoice, UpstreamApi, Usage,
+        Content, ContentPart, ErrorKind, EventStream, FinishReason, ImageRequest, InferenceRequest,
+        Provider, ProviderEvent, ProxyError, Role, Tool, ToolChoice, UpstreamApi, Usage,
     },
     metrics::{Metrics, Stage},
-    store::PgStore,
+    store::{CompatibleEndpoint, PgStore},
 };
 
 const NAME: &str = "OpenAI-compatible API";
@@ -39,38 +39,35 @@ impl OpenAiCompatibleProvider {
             metrics,
         }
     }
-}
 
-#[async_trait]
-impl Provider for OpenAiCompatibleProvider {
-    async fn infer(
+    async fn endpoint(
         &self,
         provider_id: &str,
-        request: InferenceRequest,
-        cancellation: CancellationToken,
-    ) -> Result<EventStream, ProxyError> {
-        let cancelled = || ProxyError::new(ErrorKind::Cancelled, "Request cancelled");
-        let endpoint = {
-            let _timer = self.metrics.time_stage(Stage::CredentialRead);
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(cancelled()),
-                endpoint = self.store.compatible_endpoint(provider_id) => endpoint?,
-            }
-        };
-        let (path, body) = match endpoint.api {
-            UpstreamApi::ChatCompletions => ("chat/completions", chat_body(request)),
-            UpstreamApi::Responses => ("responses", responses_body(request)),
-        };
+        cancellation: &CancellationToken,
+    ) -> Result<CompatibleEndpoint, ProxyError> {
+        let _timer = self.metrics.time_stage(Stage::CredentialRead);
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
+            endpoint = self.store.compatible_endpoint(provider_id) => endpoint,
+        }
+    }
+
+    async fn send(
+        &self,
+        endpoint: &CompatibleEndpoint,
+        path: &str,
+        body: Value,
+        cancellation: &CancellationToken,
+    ) -> Result<Response, ProxyError> {
         let upstream = self
             .client
             .post(format!("{}/{path}", endpoint.base_url))
-            .header("Accept", "text/event-stream")
-            .bearer_auth(endpoint.api_key)
+            .bearer_auth(&endpoint.api_key)
             .json(&body);
         drop(body);
         let response = tokio::select! {
-            _ = cancellation.cancelled() => return Err(cancelled()),
+            _ = cancellation.cancelled() => return Err(ProxyError::new(ErrorKind::Cancelled, "Request cancelled")),
             response = upstream.send() => response
                 .map_err(|_| ProxyError::new(ErrorKind::Upstream, format!("{NAME} request failed")))?,
         };
@@ -78,12 +75,55 @@ impl Provider for OpenAiCompatibleProvider {
         if response.status() == StatusCode::FORBIDDEN {
             return Err(invalid_request(response, NAME).await);
         }
-        let response = check_api_response(response, NAME).await?;
+        check_api_response(response, NAME).await
+    }
+}
+
+#[async_trait]
+impl Provider for OpenAiCompatibleProvider {
+    async fn generate_image(
+        &self,
+        provider_id: &str,
+        mut request: ImageRequest,
+        cancellation: CancellationToken,
+    ) -> Result<EventStream, ProxyError> {
+        let endpoint = self.endpoint(provider_id, &cancellation).await?;
+        let images = std::mem::take(&mut request.images);
+        let mut body = openai::image_body(request);
+        body["response_format"] = json!("b64_json");
+        if !images.is_empty() {
+            // OpenRouter edits through the generation endpoint.
+            body["input_references"] = images.into_iter().map(image_part).collect();
+        }
+        let response = self
+            .send(&endpoint, "images/generations", body, &cancellation)
+            .await?;
+        Ok(openai::image_stream(response))
+    }
+
+    async fn infer(
+        &self,
+        provider_id: &str,
+        request: InferenceRequest,
+        cancellation: CancellationToken,
+    ) -> Result<EventStream, ProxyError> {
+        let endpoint = self.endpoint(provider_id, &cancellation).await?;
+        let (path, body) = match endpoint.api {
+            UpstreamApi::ChatCompletions => ("chat/completions", chat_body(request)),
+            UpstreamApi::Responses => ("responses", responses_body(request)),
+        };
+        let response = self.send(&endpoint, path, body, &cancellation).await?;
         Ok(match endpoint.api {
             UpstreamApi::ChatCompletions => chat_stream(response, cancellation),
             UpstreamApi::Responses => openai::responses_stream(response, None, cancellation),
         })
     }
+}
+
+fn image_part(url: String) -> Value {
+    let mut value = json!({"type":"image_url","image_url":{}});
+    value["image_url"]["url"] = Value::String(url);
+    value
 }
 
 fn responses_body(mut request: InferenceRequest) -> Value {
@@ -129,11 +169,7 @@ fn chat_content(mut content: Vec<ContentPart>) -> Value {
                     value["text"] = Value::String(text);
                     value
                 }
-                Content::Image(url) => {
-                    let mut value = json!({"type":"image_url","image_url":{}});
-                    value["image_url"]["url"] = Value::String(url);
-                    value
-                }
+                Content::Image(url) => image_part(url),
             };
             if let Some(cache_control) = part.cache_control {
                 value["cache_control"] = cache_control;

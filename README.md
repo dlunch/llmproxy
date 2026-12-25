@@ -3,7 +3,7 @@
 A Rust LLM proxy for subscriptions and API keys with separate API, gateway, and provider modules.
 
 - `POST /v1/chat/completions` and `POST /v1/responses` with ordered text and image input, streaming or collected.
-- `POST /v1/images/generations` and `POST /v1/images/edits` through Codex or the OpenAI API, returning one base64 image.
+- `POST /v1/images/generations` and `POST /v1/images/edits` through Codex, the OpenAI API, or an OpenAI-compatible API, returning one base64 image.
 - Codex OAuth and HTTP inference directly, without invoking Codex CLI.
 - Claude through the official [Claude Code](https://code.claude.com/docs/en/overview) executable using `claude -p`.
 - The OpenAI Responses API and Anthropic Messages API directly over HTTP with stored API keys.
@@ -171,9 +171,11 @@ Register OpenRouter, or any other server with an OpenAI-style API, with its base
 {"kind": "openai_compatible", "label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "api": "chat_completions"}
 ```
 
-`api` is `chat_completions` or `responses`; the proxy appends `/chat/completions` or `/responses` to `base_url`. It is independent of the protocol your client uses, because the proxy converts messages, function calls, and streams between the two. The base URL can be plain HTTP or a private address, so any account holder can make the proxy send requests to hosts it can reach. Save an API key even if the server ignores it; any placeholder works.
+`api` is `chat_completions` or `responses`; the proxy appends `/chat/completions` or `/responses` to `base_url`. It is independent of the protocol your client uses, because the proxy converts messages, function calls, and streams between the two. The base URL must be on the public internet: private, loopback, link-local, and other reserved addresses are rejected when the URL is saved and again when its host name is resolved for a request. Save an API key even if the server ignores it; any placeholder works.
 
-With `chat_completions`, developer messages are sent as system messages, output limits as `max_tokens`, and native search as `web_search_options: {}`; hosted Code Interpreter is ignored. On OpenRouter, an upstream model name such as `openai/gpt-5.4:online` enables search for every request on that route. Reasoning output is not forwarded, and image generation is unsupported. The proxy records the `cost` OpenRouter reports as `cost_usd`.
+With `chat_completions`, developer messages are sent as system messages, output limits as `max_tokens`, and native search as `web_search_options: {}`; hosted Code Interpreter is ignored. On OpenRouter, an upstream model name such as `openai/gpt-5.4:online` enables search for every request on that route. Reasoning output is not forwarded. The proxy records the `cost` OpenRouter reports as `cost_usd`.
+
+Image requests use the JSON formats above and go to `/images/generations` under either protocol. Edits go to the same path with the reference images in `input_references`, as OpenRouter defines; other servers may ignore that field and generate an image without them.
 
 HTTP 402 and 429 reroute the request to another provider. HTTP 403 fails only that request, because OpenRouter uses it for moderation; this also covers OpenRouter key spending limits, which therefore do not reroute.
 

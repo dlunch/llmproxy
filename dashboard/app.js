@@ -62,6 +62,7 @@ function explain(error) {
     "API key must contain 1 to 1024 printable ASCII characters": "Enter the API key exactly as issued, without spaces.",
     "This provider does not accept an API key": "This provider signs in with a subscription account instead of an API key.",
     "Base URL must be an HTTP or HTTPS URL without credentials, a query, or a fragment": "Enter an HTTP or HTTPS base URL without credentials, a query, or a fragment.",
+    "Base URL must not point to a private or local network": "Enter a public address. Private and local network addresses are not allowed.",
     "This provider uses an API key instead of a login": "This provider uses an API key. Save the key on its card.",
   };
   return messages[error.message] || error.message || "The request could not be completed. Please try again.";

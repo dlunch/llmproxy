@@ -54,8 +54,12 @@ struct ImageData {
 
 #[derive(Deserialize)]
 struct ImageUsage {
-    input_tokens: u64,
-    output_tokens: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    // OpenRouter uses the Chat Completions names and reports the charged amount.
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    cost: Option<f64>,
 }
 
 impl OpenAiProvider {
@@ -187,25 +191,15 @@ impl Provider for OpenAiProvider {
     async fn generate_image(
         &self,
         provider_id: &str,
-        request: ImageRequest,
+        mut request: ImageRequest,
         cancellation: CancellationToken,
     ) -> Result<EventStream, ProxyError> {
-        let mut body = json!({"model":request.model});
-        body["prompt"] = Value::String(request.prompt);
-        for (key, value) in [
-            ("size", request.size),
-            ("quality", request.quality),
-            ("background", request.background),
-        ] {
-            if let Some(value) = value {
-                body[key] = Value::String(value);
-            }
-        }
+        let images = std::mem::take(&mut request.images);
+        let mut body = image_body(request);
         let mut url = &self.image_generations_url;
-        if !request.images.is_empty() {
+        if !images.is_empty() {
             url = &self.image_edits_url;
-            body["images"] = request
-                .images
+            body["images"] = images
                 .into_iter()
                 .map(|image| {
                     let mut reference = json!({});
@@ -222,28 +216,8 @@ impl Provider for OpenAiProvider {
         let upstream = upstream.json(&body);
         drop(body);
         // The gateway can reroute rejected requests only before it accepts the stream.
-        let (mut response, _) = self.send(provider_id, upstream, &cancellation).await?;
-        Ok(Box::pin(async_stream::try_stream! {
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await
-                .map_err(|_| ProxyError::new(ErrorKind::Upstream, "OpenAI image response failed"))?
-            {
-                if body.len() + chunk.len() > MAX_IMAGE_RESPONSE_BYTES {
-                    Err(ProxyError::new(ErrorKind::Upstream, "OpenAI image response too large"))?;
-                }
-                body.extend_from_slice(&chunk);
-            }
-            let image: ImageResponse = serde_json::from_slice(&body)
-                .map_err(|_| ProxyError::new(ErrorKind::Upstream, "Invalid OpenAI image response"))?;
-            let data = image.data.into_iter().next().map(|data| data.b64_json)
-                .filter(|data| !data.is_empty())
-                .ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "OpenAI returned no image"))?;
-            if let Some(usage) = image.usage {
-                yield ProviderEvent::Usage(Usage { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens, ..Usage::default() });
-            }
-            yield ProviderEvent::Image(data);
-            yield ProviderEvent::Finished(FinishReason::Stop);
-        }))
+        let (response, _) = self.send(provider_id, upstream, &cancellation).await?;
+        Ok(image_stream(response))
     }
 
     async fn infer(
@@ -264,6 +238,49 @@ impl Provider for OpenAiProvider {
             generation.map(|generation| (self.store.clone(), provider_id.to_owned(), generation));
         Ok(responses_stream(response, quota, cancellation))
     }
+}
+
+/// Leaves out reference images, which each API encodes differently.
+pub(super) fn image_body(request: ImageRequest) -> Value {
+    let mut body = json!({"model":request.model});
+    body["prompt"] = Value::String(request.prompt);
+    for (key, value) in [
+        ("size", request.size),
+        ("quality", request.quality),
+        ("background", request.background),
+    ] {
+        if let Some(value) = value {
+            body[key] = Value::String(value);
+        }
+    }
+    body
+}
+
+pub(super) fn image_stream(mut response: Response) -> EventStream {
+    Box::pin(async_stream::try_stream! {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await
+            .map_err(|_| ProxyError::new(ErrorKind::Upstream, "OpenAI image response failed"))?
+        {
+            if body.len() + chunk.len() > MAX_IMAGE_RESPONSE_BYTES {
+                Err(ProxyError::new(ErrorKind::Upstream, "OpenAI image response too large"))?;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let image: ImageResponse = serde_json::from_slice(&body)
+            .map_err(|_| ProxyError::new(ErrorKind::Upstream, "Invalid OpenAI image response"))?;
+        let data = image.data.into_iter().next().map(|data| data.b64_json)
+            .filter(|data| !data.is_empty())
+            .ok_or_else(|| ProxyError::new(ErrorKind::Upstream, "OpenAI returned no image"))?;
+        if let Some(usage) = image.usage
+            && let (Some(input_tokens), Some(output_tokens)) =
+                (usage.input_tokens.or(usage.prompt_tokens), usage.output_tokens.or(usage.completion_tokens))
+        {
+            yield ProviderEvent::Usage(Usage { input_tokens, output_tokens, cost_usd: usage.cost, ..Usage::default() });
+        }
+        yield ProviderEvent::Image(data);
+        yield ProviderEvent::Finished(FinishReason::Stop);
+    })
 }
 
 pub(super) fn responses_body(request: InferenceRequest, public_api: bool) -> Value {

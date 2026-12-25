@@ -7,6 +7,7 @@ use llmproxy::{
     gateway::{ConfiguredPolicy, Gateway},
     management::{ManagementJwt, ManagementState, oauth::OAuthManager},
     metrics::Metrics,
+    network::PublicResolver,
     providers::{
         anthropic::AnthropicProvider,
         claude::{ClaudeAuth, ClaudeProvider},
@@ -63,12 +64,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let store = PgStore::new(pool);
     store.migrate().await?;
     store.reconcile_expired_requests().await?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(config.request_timeout_seconds))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("llmproxy/", env!("CARGO_PKG_VERSION")))
-        .build()?;
+    let client_builder = || {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(config.request_timeout_seconds))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("llmproxy/", env!("CARGO_PKG_VERSION")))
+    };
+    let client = client_builder().build()?;
+    // Account holders choose these hosts, so they must not reach the server's own network.
+    let public_client = client_builder().dns_resolver(PublicResolver).build()?;
     let metrics = Arc::new(Metrics::default());
     let codex_auth = CodexAuth::new(client.clone(), "https://auth.openai.com".into());
     let claude_auth = ClaudeAuth::new(
@@ -105,7 +110,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ProviderKind::OpenAiCompatible,
             Arc::new(OpenAiCompatibleProvider::new(
                 store.clone(),
-                client.clone(),
+                public_client,
                 metrics.clone(),
             )) as Arc<dyn Provider>,
         ),

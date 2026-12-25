@@ -8,11 +8,12 @@ use axum::{
 use futures_util::StreamExt;
 use llmproxy::{
     core::{
-        Content, ContentPart, ErrorKind, FinishReason, FunctionDefinition, InferenceRequest,
-        Message, Provider, ProviderEvent, ProviderKind, ProxyError, Role, Tool, ToolCall,
-        ToolChoice, UpstreamApi,
+        Content, ContentPart, ErrorKind, FinishReason, FunctionDefinition, ImageRequest,
+        InferenceRequest, Message, Provider, ProviderEvent, ProviderKind, ProxyError, Role, Tool,
+        ToolCall, ToolChoice, UpstreamApi,
     },
     metrics::Metrics,
+    network::PublicResolver,
     providers::openai_compatible::OpenAiCompatibleProvider,
     store::PgStore,
 };
@@ -294,4 +295,52 @@ async fn a_refused_request_does_not_reject_the_api_key() {
         assert_eq!(error.message == "flagged", status == "403");
     }
     fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL PostgreSQL"]
+async fn images_send_references_to_the_generation_endpoint() {
+    let app = Router::new().route("/v1/images/generations", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+        assert_eq!(headers["authorization"], "Bearer sk-fixture");
+        assert_eq!(body, json!({
+            "model":"vendor/image","prompt":"a cat","quality":"high","response_format":"b64_json",
+            "input_references":[{"type":"image_url","image_url":{"url":"https://example.com/cat.png"}}]
+        }));
+        Json(json!({"created":1,"data":[{"b64_json":"Y2F0","media_type":"image/png"}],"usage":{"prompt_tokens":2,"completion_tokens":9,"total_tokens":11,"cost":0.04}}))
+    }));
+    let fixture = Fixture::new(app, UpstreamApi::Responses).await;
+    let image = ImageRequest {
+        model: "vendor/image".into(),
+        prompt: "a cat".into(),
+        images: vec!["https://example.com/cat.png".into()],
+        size: None,
+        quality: Some("high".into()),
+        background: None,
+    };
+    let events: Vec<_> = fixture
+        .provider
+        .generate_image(&fixture.id, image, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(events.as_slice(), [
+        Ok(ProviderEvent::Usage(usage)),
+        Ok(ProviderEvent::Image(data)),
+        Ok(ProviderEvent::Finished(FinishReason::Stop)),
+    ] if data == "Y2F0" && (usage.input_tokens, usage.output_tokens, usage.cost_usd) == (2, 9, Some(0.04))));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn public_resolver_refuses_names_with_only_local_addresses() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, Router::new()).await.unwrap() });
+    reqwest::get(&url).await.unwrap();
+    let client = reqwest::Client::builder()
+        .dns_resolver(PublicResolver)
+        .build()
+        .unwrap();
+    assert!(client.get(&url).send().await.unwrap_err().is_connect());
 }

@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     core::{ErrorKind, ProviderKind, ProxyError, UpstreamApi},
+    network::is_public,
     store::{
         PgStore,
         management::{
@@ -159,21 +160,35 @@ fn label(value: &str) -> Result<&str, ProxyError> {
     Ok(value)
 }
 
-/// Private hosts and plain HTTP are allowed so that self-hosted model servers can be used.
-fn base_url(value: &str) -> Result<&str, ProxyError> {
+async fn base_url(value: &str) -> Result<&str, ProxyError> {
     let value = value.trim().trim_end_matches('/');
-    let valid = value.len() <= 2048
-        && reqwest::Url::parse(value).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https")
+    let url = reqwest::Url::parse(value)
+        .ok()
+        .filter(|url| {
+            value.len() <= 2048
+                && matches!(url.scheme(), "http" | "https")
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.query().is_none()
                 && url.fragment().is_none()
-        });
-    if !valid {
+        })
+        .ok_or_else(|| {
+            ProxyError::new(
+                ErrorKind::InvalidRequest,
+                "Base URL must be an HTTP or HTTPS URL without credentials, a query, or a fragment",
+            )
+        })?;
+    let host = url
+        .host_str()
+        .expect("HTTP URLs have a host")
+        .trim_matches(['[', ']']);
+    // Literals always resolve. A name that does not resolve yet is checked again when connecting.
+    if let Ok(mut addresses) = tokio::net::lookup_host((host, 0)).await
+        && addresses.any(|address| !is_public(address.ip()))
+    {
         return Err(ProxyError::new(
             ErrorKind::InvalidRequest,
-            "Base URL must be an HTTP or HTTPS URL without credentials, a query, or a fragment",
+            "Base URL must not point to a private or local network",
         ));
     }
     Ok(value)
@@ -305,6 +320,10 @@ async fn register_provider(
             "OpenAI-compatible providers, and only those, require base_url and api",
         ));
     }
+    let base_url = match body.base_url.as_deref() {
+        Some(value) => Some(base_url(value).await?),
+        None => None,
+    };
     Ok((
         StatusCode::CREATED,
         Json(
@@ -315,7 +334,7 @@ async fn register_provider(
                     body.kind,
                     label(&body.label)?,
                     body.enabled.unwrap_or(true),
-                    body.base_url.as_deref().map(base_url).transpose()?,
+                    base_url,
                     body.api,
                 )
                 .await?,
@@ -338,7 +357,10 @@ async fn update_provider(
         ));
     }
     let label = body.label.as_deref().map(label).transpose()?;
-    let base_url = body.base_url.as_deref().map(base_url).transpose()?;
+    let base_url = match body.base_url.as_deref() {
+        Some(value) => Some(base_url(value).await?),
+        None => None,
+    };
     if endpoint_changed
         && !matches!(
             state.store.owned_provider(account_id, &id).await?.kind,
