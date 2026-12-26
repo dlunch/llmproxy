@@ -196,6 +196,11 @@ impl PgStore {
         Ok((context, routes))
     }
 
+    pub async fn routed_models(&self, account_id: Uuid) -> Result<Vec<String>, ProxyError> {
+        Ok(sqlx::query_scalar("SELECT DISTINCT m.model FROM provider_models m JOIN provider_instances p ON p.id=m.provider_id WHERE p.account_id=$1 AND p.enabled AND p.kind IS NOT NULL ORDER BY m.model")
+            .bind(account_id).fetch_all(&self.pool).await?)
+    }
+
     pub async fn provider_states(
         &self,
         account_id: Uuid,

@@ -38,6 +38,7 @@ pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/metrics", get(metrics))
+        .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/responses", post(responses))
         .route(
@@ -472,6 +473,20 @@ async fn authenticate(state: &ApiState, headers: &HeaderMap) -> Result<Principal
         .authenticate_token(&digest)
         .await?
         .ok_or_else(|| ProxyError::new(ErrorKind::Unauthorized, "Invalid or revoked API token"))
+}
+
+async fn models(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ProxyError> {
+    let principal = authenticate(&state, &headers).await?;
+    let models = state.store.routed_models(principal.account_id).await?;
+    // Routes carry no creation time or owner; clients that type the list require both fields.
+    let data: Vec<_> = models
+        .iter()
+        .map(|id| json!({"id": id, "object": "model", "created": 0, "owned_by": "llmproxy"}))
+        .collect();
+    Ok(Json(json!({"object": "list", "data": data})))
 }
 
 async fn chat(

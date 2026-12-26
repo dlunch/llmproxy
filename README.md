@@ -4,6 +4,7 @@ A Rust LLM proxy for subscriptions and API keys with separate API, gateway, and 
 
 - `POST /v1/chat/completions` and `POST /v1/responses` with ordered text and image input, streaming or collected.
 - `POST /v1/images/generations` and `POST /v1/images/edits` through Codex, the OpenAI API, or an OpenAI-compatible API, returning one base64 image.
+- `GET /v1/models` listing the model aliases routed to the account's enabled providers.
 - Codex OAuth and HTTP inference directly, without invoking Codex CLI.
 - Claude through the official [Claude Code](https://code.claude.com/docs/en/overview) executable using `claude -p`.
 - The OpenAI Responses API and Anthropic Messages API directly over HTTP with stored API keys.

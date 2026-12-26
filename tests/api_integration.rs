@@ -1380,6 +1380,50 @@ async fn api_tokens_share_account_usage() {
     fixture.cleanup().await;
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn models_lists_each_alias_routed_to_an_enabled_provider_once() {
+    let fixture = Fixture::new().await;
+    for (enabled, model) in [(true, "test"), (true, "extra"), (false, "disabled")] {
+        let provider_id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO provider_instances(id,account_id,kind,label,enabled) VALUES($1,$2,'codex','Other',$3)")
+            .bind(&provider_id).bind(fixture.account_id).bind(enabled)
+            .execute(&fixture.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO provider_models(provider_id,model,upstream_model) VALUES($1,$2,'upstream')",
+        )
+        .bind(&provider_id)
+        .bind(model)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    }
+    let list = |authorization: Option<String>| {
+        let mut request = Request::builder().uri("/v1/models");
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        fixture
+            .app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+    };
+    assert_eq!(list(None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let response = list(Some(format!("Bearer {}", fixture.token)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"object":"list","data":[
+            {"id":"extra","object":"model","created":0,"owned_by":"llmproxy"},
+            {"id":"test","object":"model","created":0,"owned_by":"llmproxy"},
+        ]})
+    );
+    fixture.cleanup().await;
+}
+
 #[derive(Clone)]
 struct LogBuffer(Arc<Mutex<Vec<u8>>>);
 
