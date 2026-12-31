@@ -708,48 +708,93 @@ function updateRouteProviders() {
   }
 }
 
-function addRoute(route = { model: "", provider_id: "", upstream_model: "", priority: 0 }) {
-  if (!document.getElementById("route-list").querySelector(".route-row")) document.getElementById("route-list").replaceChildren();
-  const row = element("div", "route-row");
-  const sequence = ++state.routeSequence;
-  for (const [name, title, placeholder] of [["model", "Requested model name", "e.g. my-model"], ["provider_id", "Provider", ""], ["upstream_model", "Provider model name", "e.g. claude-sonnet-4-6"], ["priority", "Priority", "0"]]) {
-    const field = element("div");
-    const label = element("label", "", title);
-    const input = element(name === "provider_id" ? "select" : "input");
-    input.name = name;
-    input.id = `route-${sequence}-${name}`;
-    input.required = true;
-    label.htmlFor = input.id;
-    if (name === "provider_id") input.dataset.initial = route[name];
-    else {
-      input.value = route[name];
-      input.placeholder = placeholder;
-      if (name === "priority") { input.type = "number"; input.min = "-2147483648"; input.max = "2147483647"; input.step = "1"; }
-      else input.maxLength = 256;
-    }
-    field.append(label, input);
-    row.append(field);
-  }
+// Moves the siblings instead of the row so the handle keeps its focus and pointer capture.
+function moveRoute(row, target) {
+  if (!target || target === row || target.parentElement !== row.parentElement) return;
+  if (row.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_PRECEDING) while (row.nextElementSibling !== target) row.after(row.previousElementSibling);
+  else while (row.previousElementSibling !== target) row.before(row.nextElementSibling);
+  markRoutingDirty();
+}
+
+function addRoute(rows, route = { provider_id: "", upstream_model: "" }) {
+  const row = element("li", "route-row");
+  const handle = element("button", "route-handle", "⠿");
+  handle.type = "button";
+  handle.setAttribute("aria-label", "Reorder this provider: drag, or press the up and down arrow keys");
+  handle.addEventListener("pointerdown", (event) => {
+    handle.setPointerCapture(event.pointerId);
+    row.classList.add("dragging");
+  });
+  handle.addEventListener("pointermove", (event) => {
+    if (handle.hasPointerCapture(event.pointerId)) moveRoute(row, document.elementFromPoint(event.clientX, event.clientY)?.closest(".route-row"));
+  });
+  handle.addEventListener("lostpointercapture", () => row.classList.remove("dragging"));
+  handle.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    moveRoute(row, event.key === "ArrowUp" ? row.previousElementSibling : row.nextElementSibling);
+  });
+  const provider = element("select");
+  provider.name = "provider_id";
+  provider.required = true;
+  provider.dataset.initial = route.provider_id;
+  provider.setAttribute("aria-label", "Provider");
+  const upstream = element("input");
+  upstream.name = "upstream_model";
+  upstream.required = true;
+  upstream.maxLength = 256;
+  upstream.value = route.upstream_model;
+  upstream.placeholder = "Provider model name, e.g. claude-sonnet-4-6";
+  upstream.setAttribute("aria-label", "Provider model name");
   const remove = element("button", "route-remove", "Remove");
   remove.type = "button";
-  remove.setAttribute("aria-label", "Remove this model route");
+  remove.setAttribute("aria-label", "Remove this provider from the model");
   remove.addEventListener("click", () => {
-    row.remove();
+    const list = document.getElementById("route-list");
+    if (rows.children.length === 1) rows.parentElement.remove();
+    else row.remove();
     markRoutingDirty();
-    if (!document.getElementById("route-list").children.length) empty(document.getElementById("route-list"), "No model routes to save.", "Add a route, or save to clear all existing routes.");
+    if (!list.children.length) empty(list, "No model routes to save.", "Add a model, or save to clear all existing routes.");
     document.getElementById("add-route").focus();
   });
-  row.append(remove);
-  document.getElementById("route-list").append(row);
+  row.append(handle, provider, upstream, remove);
+  rows.append(row);
   updateRouteProviders();
   return row;
+}
+
+function addRouteGroup(model = "", routes = [undefined]) {
+  const list = document.getElementById("route-list");
+  if (!list.querySelector(".route-group")) list.replaceChildren();
+  const group = element("section", "route-group");
+  const label = element("label", "", "Requested model name");
+  const input = element("input");
+  input.name = "model";
+  input.id = `route-${++state.routeSequence}-model`;
+  input.required = true;
+  input.maxLength = 256;
+  input.value = model;
+  input.placeholder = "e.g. my-model";
+  label.htmlFor = input.id;
+  const rows = element("ol", "route-rows");
+  const add = element("button", "secondary route-add", "+ Add provider");
+  add.type = "button";
+  add.addEventListener("click", () => {
+    addRoute(rows).querySelector("select").focus();
+    markRoutingDirty();
+  });
+  group.append(label, input, rows, add);
+  list.append(group);
+  for (const route of routes) addRoute(rows, route);
+  return group;
 }
 
 function renderRouting() {
   document.getElementById("routing-strategy").value = state.routing.strategy;
   document.getElementById("route-list").replaceChildren();
-  for (const route of state.routing.routes) addRoute(route);
-  if (!state.routing.routes.length) empty(document.getElementById("route-list"), "No model routes configured.", "Add a provider, then create your first route.");
+  const groups = Map.groupBy(state.routing.routes, (route) => route.model);
+  for (const [model, routes] of groups) addRouteGroup(model, routes.sort((a, b) => a.priority - b.priority));
+  if (!groups.size) empty(document.getElementById("route-list"), "No model routes configured.", "Add a provider, then create your first route.");
   document.getElementById("routing-dirty").hidden = !state.routingDirty;
 }
 
@@ -961,18 +1006,18 @@ document.getElementById("provider-form").addEventListener("submit", (event) => {
 document.getElementById("routing-form").addEventListener("input", markRoutingDirty);
 document.getElementById("routing-form").addEventListener("change", markRoutingDirty);
 document.getElementById("add-route").addEventListener("click", () => {
-  const row = addRoute();
+  const group = addRouteGroup();
   markRoutingDirty();
-  row.querySelector("input").focus();
+  group.querySelector("input").focus();
 });
 document.getElementById("routing-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  const routes = [...document.getElementById("route-list").querySelectorAll(".route-row")].map((row) => ({
-    model: row.querySelector("[name=model]").value.trim(),
+  const routes = [...document.getElementById("route-list").querySelectorAll(".route-group")].flatMap((group) => [...group.querySelectorAll(".route-row")].map((row, priority) => ({
+    model: group.querySelector("[name=model]").value.trim(),
     provider_id: row.querySelector("[name=provider_id]").value,
     upstream_model: row.querySelector("[name=upstream_model]").value.trim(),
-    priority: Number(row.querySelector("[name=priority]").value),
-  }));
+    priority,
+  })));
   submit(event.currentTarget, "routing-message", async (data) => {
     const routing = await api("/routing", { method: "PUT", body: { strategy: data.get("strategy"), routes } });
     state.routingVersion += 1;

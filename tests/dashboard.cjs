@@ -163,16 +163,14 @@ const { chromium } = require("playwright");
     await page.locator('nav [data-view="routing"]').click();
     await page.locator("#routing-strategy").selectOption("priority");
     await page.locator("#add-route").click();
+    await page.locator('.route-group [name="model"]').fill("chat");
     const first = page.locator(".route-row").first();
-    await first.locator('[name="model"]').fill("chat");
     await first.locator('[name="provider_id"]').selectOption(providers[0].id);
     await first.locator('[name="upstream_model"]').fill("test-model");
-    await first.locator('[name="priority"]').fill("2");
     await page.locator("#routing-form button[type=submit]").click();
     await page.getByText("Model routes saved.").waitFor();
-    await page.locator("#add-route").click();
+    await page.locator(".route-add").click();
     const second = page.locator(".route-row").last();
-    await second.locator('[name="model"]').fill("chat");
     await second.locator('[name="provider_id"]').selectOption(providers[0].id);
     await second.locator('[name="upstream_model"]').fill("duplicate");
     await page.locator("#routing-form button[type=submit]").click();
@@ -183,6 +181,20 @@ const { chromium } = require("playwright");
     await second.locator('[name="provider_id"]').selectOption(providers[1].id);
     await page.locator("#routing-form button[type=submit]").click();
     await page.getByText("Model routes saved.").waitFor();
+
+    // Dragging a provider above another gives it the higher priority.
+    await page.locator(".route-handle").last().hover();
+    await page.mouse.down();
+    const top = await page.locator(".route-row").first().boundingBox();
+    await page.mouse.move(top.x + top.width / 2, top.y + top.height / 2, { steps: 5 });
+    await page.mouse.up();
+    await page.locator("#routing-form button[type=submit]").click();
+    await page.getByText("Model routes saved.").waitFor();
+    const reordered = await (await context.request.get(`${apiUrl}/management/routing`)).json();
+    assert.deepEqual(reordered.routes.toSorted((a, b) => a.priority - b.priority).map((route) => route.provider_id), [providers[1].id, providers[0].id]);
+    await page.locator(".route-handle").first().press("ArrowDown");
+    assert.equal(await page.locator('.route-row [name="provider_id"]').first().inputValue(), providers[0].id);
+    assert.equal(await page.locator(".route-handle").last().evaluate((handle) => handle === document.activeElement), true);
 
     // A slow bootstrap read must not overwrite edits made after a newer refresh.
     let releaseRouting;
@@ -204,12 +216,12 @@ const { chromium } = require("playwright");
     await page.locator('nav [data-view="routing"]').click();
     await page.locator("#refresh-button").click();
     await page.waitForFunction(() => !document.getElementById("routing-fields").disabled);
-    await page.locator('.route-row [name="model"]').first().fill("unsaved-route");
+    await page.locator('.route-group [name="model"]').first().fill("unsaved-route");
     const staleResponse = page.waitForResponse(`${apiUrl}/management/routing`);
     releaseRouting();
     await staleResponse;
     await page.waitForFunction(() => document.getElementById("updated-at").textContent.includes("Updated at"));
-    assert.equal(await page.locator('.route-row [name="model"]').first().inputValue(), "unsaved-route");
+    assert.equal(await page.locator('.route-group [name="model"]').first().inputValue(), "unsaved-route");
     await page.unroute(`${apiUrl}/management/routing`);
 
     await page.locator('nav [data-view="account"]').click();

@@ -1257,23 +1257,58 @@ tbody tr:last-child td {
   margin: 0 0 22px;
 }
 
-.route-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr 1fr 90px auto;
-  gap: 12px;
-  align-items: end;
+.route-group {
   border-bottom: 1px solid #edf1eb;
   padding: 2px 0 22px;
 }
 
-.route-row label {
-  font-size: 11px;
-  font-weight: 500;
+.route-rows {
+  counter-reset: route;
+  list-style: none;
+  margin: 12px 0;
+  padding: 0 0 0 20px;
+  border-left: 2px solid #edf1eb;
+}
+
+.route-row {
+  counter-increment: route;
+  display: grid;
+  grid-template-columns: auto 1fr 1fr auto;
+  gap: 12px;
+  align-items: center;
+  padding: 5px 0;
+  background: #fff;
+}
+
+.route-row.dragging {
+  opacity: .55;
 }
 
 .route-row input,.route-row select {
   font-size: 12px;
   padding: 10px;
+}
+
+.route-handle {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  color: #8a958e;
+  background: transparent;
+  min-height: 40px;
+  padding: 8px 6px;
+  font-size: 12px;
+}
+
+.route-handle::after {
+  content: counter(route);
+  min-width: 14px;
+}
+
+.route-add {
+  margin-left: 22px;
+  padding: 7px 12px;
+  font-size: 12px;
 }
 
 .route-remove {
@@ -1528,15 +1563,6 @@ dialog>.muted {
   .table-panel>.panel-heading {
     padding: 0 22px;
   }
-  .route-row {
-    grid-template-columns: 1fr 1fr 1fr;
-  }
-  .route-row>div:nth-child(4) {
-    grid-column: 1;
-  }
-  .route-remove {
-    justify-self: start;
-  }
   .auth-screen {
     gap: 55px;
     padding: 50px 35px;
@@ -1775,21 +1801,18 @@ dialog>.muted {
   .metric-item dd {
     font-size: 24px;
   }
+  .route-rows {
+    padding-left: 8px;
+  }
   .route-row {
-    grid-template-columns: 1fr 1fr;
-    gap: 0 12px;
-    padding-bottom: 20px;
+    grid-template-columns: auto 1fr auto;
+    gap: 6px 8px;
   }
-  .route-row>div:nth-child(3) {
-    grid-column: 1/-1;
+  .route-row input {
+    grid-area: 2/2/3/4;
   }
-  .route-row>div:nth-child(4) {
-    grid-column: 1;
-  }
-  .route-remove {
-    align-self: end;
-    justify-self: end;
-    margin-bottom: 1px;
+  .route-add {
+    margin-left: 10px;
   }
   .form-footer {
     flex-direction: column;
